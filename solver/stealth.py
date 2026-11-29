@@ -166,6 +166,70 @@ STEALTH_JS = """
     if (!window.outerHeight || window.outerHeight === 0) {
         Object.defineProperty(window, 'outerHeight', { get: () => window.innerHeight + 85 });
     }
+
+    // === CRITICAL: screenX/screenY fix for CDP mouse events ===
+    // Chrome bug #40280325: CDP Input.dispatchMouseEvent reports screenX/screenY
+    // as clientX/clientY (relative to iframe, usually <100).
+    // Real mouse events report screenX/screenY as clientX + window.screenX (hundreds).
+    // Cloudflare Turnstile checks: if (screenY > 100) → human, else → bot.
+    // Fix: override MouseEvent.prototype.screenX/screenY to compute correct values.
+    // Source: ObjectAscended/CDP-bug-MouseEvent-screenX-screenY-patcher
+    const origScreenX = Object.getOwnPropertyDescriptor(MouseEvent.prototype, 'screenX');
+    const origScreenY = Object.getOwnPropertyDescriptor(MouseEvent.prototype, 'screenY');
+    if (origScreenX && origScreenX.get) {
+        Object.defineProperty(MouseEvent.prototype, 'screenX', {
+            get: function() {
+                // If screenX is 0 or equals clientX (CDP bug), compute correct value
+                var realScreenX = origScreenX.get.call(this);
+                if (realScreenX === 0 || realScreenX === this.clientX) {
+                    return this.clientX + (window.screenLeft || window.screenX || 0);
+                }
+                return realScreenX;
+            },
+            configurable: true,
+        });
+    }
+    if (origScreenY && origScreenY.get) {
+        Object.defineProperty(MouseEvent.prototype, 'screenY', {
+            get: function() {
+                var realScreenY = origScreenY.get.call(this);
+                if (realScreenY === 0 || realScreenY === this.clientY) {
+                    return this.clientY + (window.screenTop || window.screenY || 0);
+                }
+                return realScreenY;
+            },
+            configurable: true,
+        });
+    }
+    // Also patch PointerEvent (inherits from MouseEvent but may have own descriptors)
+    if (typeof PointerEvent !== 'undefined') {
+        const origPScreenX = Object.getOwnPropertyDescriptor(PointerEvent.prototype, 'screenX');
+        const origPScreenY = Object.getOwnPropertyDescriptor(PointerEvent.prototype, 'screenY');
+        if (origPScreenX && origPScreenX.get) {
+            Object.defineProperty(PointerEvent.prototype, 'screenX', {
+                get: function() {
+                    var v = origPScreenX.get.call(this);
+                    if (v === 0 || v === this.clientX) {
+                        return this.clientX + (window.screenLeft || window.screenX || 0);
+                    }
+                    return v;
+                },
+                configurable: true,
+            });
+        }
+        if (origPScreenY && origPScreenY.get) {
+            Object.defineProperty(PointerEvent.prototype, 'screenY', {
+                get: function() {
+                    var v = origPScreenY.get.call(this);
+                    if (v === 0 || v === this.clientY) {
+                        return this.clientY + (window.screenTop || window.screenY || 0);
+                    }
+                    return v;
+                },
+                configurable: true,
+            });
+        }
+    }
 })();
 """
 
