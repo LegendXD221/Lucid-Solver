@@ -251,6 +251,7 @@ class TurnstileSolver:
         html = render_hcaptcha_html(sitekey, theme=theme, size=size)
         t0 = time.monotonic()
         page = self._launcher.new_page(proxy=proxy)
+        t_page = time.monotonic()
         try:
             url_with_slash = url if url.endswith("/") else url + "/"
             page.route(url_with_slash, lambda route: route.fulfill(
@@ -261,7 +262,7 @@ class TurnstileSolver:
             t_token = time.monotonic()
             ua = extract_hcaptcha_useragent(page)
             logger.info("hsolve_timing page=%dms goto=%dms token=%dms total=%dms",
-                int((t0 - t0) * 1000), int((t_goto - t0) * 1000),
+                int((t_page - t0) * 1000), int((t_goto - t_page) * 1000),
                 int((t_token - t_goto) * 1000), int((t_token - t0) * 1000))
             if not token:
                 raise RuntimeError("hcaptcha_token_empty_after_wait")
