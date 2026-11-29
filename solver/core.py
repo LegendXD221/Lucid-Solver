@@ -32,7 +32,7 @@ class TurnstileSolver:
     WIDGET_TYPES = WIDGET_TYPES
     BROWSER_TYPES = BROWSER_TYPES
 
-    def __init__(self, headless=True, max_retries=2, timeout=20, useragent=None,
+    def __init__(self, headless=True, max_retries=5, timeout=20, useragent=None,
                  browser_type="chrome", browser_path=None):
         self.headless = env_bool("HEADLESS", headless)
         self.max_retries = int(os.getenv("MAX_RETRIES", max_retries))

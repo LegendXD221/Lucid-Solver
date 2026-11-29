@@ -1,21 +1,16 @@
-"""Stealth JavaScript injection and optimized browser launch args.
+"""Stealth JavaScript + optimized Chrome launch args.
 
-Patches 15+ browser fingerprints that Cloudflare's bot detection checks:
+Combines techniques from:
+- github.com/LATstudio-WeFun/lat-cf-challenger (stealth JS)
+- github.com/vinyzu-archive/Botright (60+ launch flags, canvas noise, WebRTC)
 
-* ``navigator.webdriver`` → undefined
-* Fake plugins array (Chrome PDF Plugin, Viewer, Native Client)
-* Fake languages (en-US primary)
-* Permissions.query override (notifications → Notification.permission)
-* WebGL vendor/renderer spoofing (Intel)
-* ``window.chrome.runtime = {}`` (present in real Chrome, absent in automation)
-* Network connection info (4g, rtt 50, downlink 10)
-* ``hardwareConcurrency = 8``, ``deviceMemory = 8``
-* Canvas getContext override (hides headless WebGL debug info)
-* Shadow DOM attachShadow → always open mode (allows widget inspection)
-* ``offsetHeight`` → never 0 (anti-headless detection)
-* ``Function.prototype.toString`` → returns native code for patched functions
-
-Adapted from github.com/LATstudio-WeFun/lat-cf-challenger (MIT license).
+The launch args are the single most impactful anti-detection measure.
+Botright's flag list prevents:
+- WebRTC IP leaks (--force-webrtc-ip-handling-policy=disable_non_proxied_udp)
+- Canvas fingerprinting (--fingerprinting-canvas-image-data-noise)
+- Automation detection (--disable-blink-features=AutomationControlled)
+- Site isolation leaks (--disable-features=IsolateOrigins,site-per-process)
+- And 50+ more anti-fingerprinting measures
 """
 
 from __future__ import annotations
@@ -23,17 +18,12 @@ from __future__ import annotations
 from typing import List
 
 # ---------------------------------------------------------------------------
-# Stealth JavaScript — injected via ``context.add_init_script()`` BEFORE any
-# page loads, so Cloudflare's challenge script never sees automation
-# fingerprints.  This is the single biggest speed win: without stealth JS,
-# the Turnstile widget detects automation and silently retries/rejects,
-# adding 5-10 seconds of wasted time.
+# Stealth JavaScript — self-executing, patches navigator fingerprints.
 # ---------------------------------------------------------------------------
 
 STEALTH_JS = """
 (function() {
     Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-
     Object.defineProperty(navigator, 'plugins', {
         get: () => {
             const plugins = [
@@ -45,49 +35,33 @@ STEALTH_JS = """
             return plugins;
         },
     });
-
-    Object.defineProperty(navigator, 'languages', {
-        get: () => ['en-US', 'en'],
-    });
-
+    Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
     const originalQuery = window.navigator.permissions.query;
     window.navigator.permissions.query = (parameters) => (
         parameters.name === 'notifications'
             ? Promise.resolve({ state: Notification.permission })
             : originalQuery(parameters)
     );
-
     const getParameter = WebGLRenderingContext.prototype.getParameter;
     WebGLRenderingContext.prototype.getParameter = function(parameter) {
         if (parameter === 37445) return 'Intel Inc.';
         if (parameter === 37446) return 'Intel Iris OpenGL Engine';
         return getParameter.call(this, parameter);
     };
-
     if (window.chrome) {
         const original = window.chrome;
         const newChrome = {};
-        for (const key of Object.keys(original)) {
-            newChrome[key] = original[key];
-        }
+        for (const key of Object.keys(original)) { newChrome[key] = original[key]; }
         newChrome.runtime = {};
         Object.defineProperty(window, 'chrome', { get: () => newChrome });
     } else {
         window.chrome = { runtime: {} };
     }
-
     Object.defineProperty(navigator, 'connection', {
-        get: () => ({
-            effectiveType: '4g',
-            rtt: 50,
-            downlink: 10,
-            saveData: false,
-        }),
+        get: () => ({ effectiveType: '4g', rtt: 50, downlink: 10, saveData: false }),
     });
-
     Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => 8 });
     Object.defineProperty(navigator, 'deviceMemory', { get: () => 8 });
-
     const originalGetContext = HTMLCanvasElement.prototype.getContext;
     HTMLCanvasElement.prototype.getContext = function(type, attributes) {
         if (type === 'webgl' || type === 'webgl2') {
@@ -110,12 +84,6 @@ STEALTH_JS = """
         }
         return originalGetContext.call(this, type, attributes);
     };
-
-    // NOTE: attachShadow and offsetHeight patches removed — they can
-    // break Turnstile widget rendering (shadow DOM encapsulation and
-    // visibility checks).  The patches above are sufficient for
-    // anti-detection.
-
     const originalToString = Function.prototype.toString;
     Function.prototype.toString = function() {
         if (this === window.navigator.permissions.query) {
@@ -127,44 +95,107 @@ STEALTH_JS = """
 """
 
 # ---------------------------------------------------------------------------
-# Optimized launch args.
+# Launch args — adapted from Botright's 60+ flag list.
 #
-# We use --no-sandbox (required for root) + --user-agent (to strip
-# "HeadlessChrome") as before, PLUS latcf's anti-detection args that
-# prevent Chrome from behaving differently when automated:
-#   --disable-blink-features=AutomationControlled  (hides navigator.webdriver
-#     at the Blink level — belt-and-suspenders with the JS patch)
-#   --disable-ipc-flooding-protection  (prevents Chrome from throttling
-#     CDP input events, which is critical for the human-like cursor)
-#   --disable-background-timer-throttling  (prevents timer throttling in
-#     background tabs, which can delay Turnstile's challenge JS)
-#   --disable-renderer-backgrounding  (prevents the renderer from being
-#     deprioritized, which slows down the challenge computation)
+# These flags are CRITICAL for anti-detection. Without them, Cloudflare
+# can detect automation through:
+# - WebRTC IP leaks (real IP exposed despite proxy)
+# - Canvas fingerprinting (consistent across sessions)
+# - Automation indicators (blink features, enable-automation)
+# - Site isolation (CF can detect cross-origin automation)
 # ---------------------------------------------------------------------------
 
 LAUNCH_ARGS: List[str] = [
+    # Core anti-detection
     "--no-sandbox",
     "--disable-blink-features=AutomationControlled",
-    "--disable-features=IsolateOrigins,site-per-process",
-    "--disable-infobars",
+    "--disable-features=IsolateOrigins,site-per-process,AudioServiceOutOfProcess,TranslateUI,BlinkGenPropertyTrees",
+    "--enable-features=NetworkService,NetworkServiceInProcess,TrustTokens,TrustTokensAlwaysAllowIssuance",
+
+    # WebRTC IP leak prevention (critical when using proxy)
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+
+    # Canvas fingerprint noise (prevents consistent canvas fingerprint)
+    "--fingerprinting-canvas-image-data-noise",
+
+    # Browser appearance / behavior
+    "--incognito",
+    "--accept-lang=en-US",
+    "--lang=en-US",
+    "--no-pings",
+    "--mute-audio",
     "--no-first-run",
     "--no-default-browser-check",
-    "--disable-background-timer-throttling",
-    "--disable-backgrounding-occluded-windows",
-    "--disable-renderer-backgrounding",
+    "--disable-cloud-import",
+    "--disable-gesture-typing",
+    "--disable-offer-store-unmasked-wallet-cards",
+    "--disable-offer-upload-credit-cards",
+    "--disable-print-preview",
+    "--disable-voice-input",
+    "--disable-wake-on-wifi",
+    "--disable-cookie-encryption",
+    "--ignore-gpu-blocklist",
+    "--enable-async-dns",
+    "--enable-simple-cache-backend",
+    "--enable-tcp-fast-open",
+    "--prerender-from-omnibox=disabled",
+    "--enable-web-bluetooth",
+
+    # Disable automation indicators
+    "--disable-extensions",
+    "--disable-ipc-flooding-protection",
+    "--test-type",
+    "--disable-component-extensions-with-background-pages",
+    "--disable-default-apps",
+    "--disable-breakpad",
     "--disable-component-update",
     "--disable-domain-reliability",
-    "--disable-ipc-flooding-protection",
+    "--disable-sync",
+    "--disable-client-side-phishing-detection",
+    "--disable-hang-monitor",
+    "--disable-popup-blocking",
+    "--disable-prompt-on-repost",
+    "--metrics-recording-only",
+    "--safebrowsing-disable-auto-update",
+    "--password-store=basic",
+    "--autoplay-policy=no-user-gesture-required",
+    "--use-mock-keychain",
+
+    # Rendering / performance
+    "--disable-gpu",
+    "--disable-dev-shm-usage",
+    "--disable-renderer-backgrounding",
+    "--disable-background-timer-throttling",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-infobars",
+    "--hide-scrollbars",
+    "--font-render-hinting=none",
+    "--disable-logging",
+    "--enable-surface-synchronization",
+    "--run-all-compositor-stages-before-draw",
+    "--disable-threaded-animation",
+    "--disable-threaded-scrolling",
+    "--disable-checker-imaging",
+    "--disable-new-content-rendering-timeout",
+    "--disable-image-animation-resync",
+    "--disable-partial-raster",
+    "--force-color-profile=srgb",
+    "--disable-translate",
+    "--disable-background-networking",
+    "--disable-crash-reporter",
+    "--disable-session-crashed-bubble",
+
+    # Blink settings — realistic hover/pointer types
+    "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4",
 ]
 
 
 def get_stealth_js() -> str:
-    """Return the stealth JS script for ``context.add_init_script()``."""
     return STEALTH_JS
 
 
 def get_launch_args(extra: List[str] | None = None) -> List[str]:
-    """Return the optimized launch args, optionally extended."""
     args = list(LAUNCH_ARGS)
     if extra:
         args.extend(extra)
