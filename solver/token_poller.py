@@ -12,6 +12,7 @@ import logging, random, time
 from typing import Optional
 from patchright.sync_api import Page
 from solver.constants import DEFAULT_UA
+from solver.cursor import Cursor, Point
 
 logger = logging.getLogger("solver.token")
 _POLL_S = 0.10
@@ -124,24 +125,28 @@ def _check_err(page: Page):
 
 
 def _click_widget(page: Page):
-    """Click the Turnstile checkbox with human-like precision."""
+    """Click the Turnstile checkbox with Bezier curve mouse movement.
+
+    Uses our Cursor class (from solver/cursor.py) which generates
+    human-like Bezier curve trajectories with overshoot, tremor, and
+    micro-correction — same technique as Botright's HumanizeMouseTrajectory.
+    """
     for sel in ('iframe[src*="challenges.cloudflare.com"]', '.cf-turnstile', '#cf-turnstile'):
         try:
             loc = page.locator(sel).first
             bd = loc.bounding_box(timeout=1500)
             if not bd or bd["width"] <= 0:
                 continue
-            # Move to the widget area first (human approach).
-            approach_x = bd["x"] + random.uniform(-50, 50)
-            approach_y = bd["y"] + random.uniform(-30, 30)
-            page.mouse.move(approach_x, approach_y)
-            time.sleep(random.uniform(0.1, 0.3))
             # Click the checkbox (x≈30 from left, vertical center).
             x = bd["x"] + 30 + (random.random()-0.5)*4
             y = bd["y"] + bd["height"]/2 + (random.random()-0.5)*3
-            page.mouse.move(x, y)
-            time.sleep(random.uniform(0.05, 0.15))
-            page.mouse.click(x, y)
+            # Use Cursor for human-like Bezier trajectory.
+            try:
+                cursor = Cursor(page)
+                cursor.click(Point(x, y), speed=1.0, hesitate=round(random.uniform(20, 60)))
+            except Exception:
+                # Fallback to direct click if Cursor fails.
+                page.mouse.click(x, y)
             return
         except:
             continue

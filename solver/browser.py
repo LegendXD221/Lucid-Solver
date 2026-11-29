@@ -1,15 +1,23 @@
-"""Sync browser lifecycle with Botright-inspired anti-detection.
+"""Sync browser lifecycle with Botright-level anti-detection.
 
-Key improvements from Botright analysis:
-1. 60+ Chrome launch flags (WebRTC leak prevention, canvas noise, etc.)
-2. Proxy geo-location matching (timezone, geolocation, locale match proxy IP)
-3. Realistic context options (screen, viewport, permissions, color_scheme)
-4. ignore_default_args=["--enable-automation"] — removes automation flag
-5. Persistent browser with auto-restart on crash
+Key improvements from deep Botright + QIN2DIM analysis:
+1. CDP Emulation.setUserAgentOverride with FULL userAgentMetadata
+   (brands, platform, architecture, bitness, fullVersionList)
+   Cloudflare checks Sec-CH-UA Client Hints — without this metadata,
+   there's a mismatch between UA string and Client Hints → instant detection.
+
+2. 69 Chrome launch flags (WebRTC leak prevention, canvas noise, etc.)
+
+3. Proxy geo-location matching (timezone, geolocation, locale match proxy IP)
+
+4. Chrome's new headless mode (--headless=new) instead of old headless
+
+5. ignore_default_args=["--enable-automation"]
 """
 from __future__ import annotations
 import json
 import logging
+import random
 import urllib.request
 from typing import Any, Dict, Optional
 from urllib.parse import unquote, urlparse
@@ -21,21 +29,42 @@ from solver.stealth import get_launch_args, get_stealth_js
 
 logger = logging.getLogger("solver.browser")
 
+# Chrome version extracted from DEFAULT_UA
+_CHROME_VERSION = "158.0.8127.36"
+_CHROME_MAJOR = "158"
+
+# Full userAgentMetadata for CDP Emulation.setUserAgentOverride.
+# This is what Cloudflare checks via Sec-CH-UA Client Hints headers.
+# Without it, the browser sends inconsistent headers → instant detection.
+_USER_AGENT_METADATA = {
+    "brands": [
+        {"brand": "Google Chrome", "version": _CHROME_MAJOR},
+        {"brand": "Not.A/Brand", "version": "99"},
+        {"brand": "Chromium", "version": _CHROME_MAJOR},
+    ],
+    "fullVersion": _CHROME_VERSION,
+    "fullVersionList": [
+        {"brand": "Google Chrome", "version": _CHROME_VERSION},
+        {"brand": "Not.A/Brand", "version": "99.0.0.0"},
+        {"brand": "Chromium", "version": _CHROME_VERSION},
+    ],
+    "platform": "Linux",
+    "architecture": "x86",
+    "bitness": "64",
+    "platformVersion": "6.12.0",
+    "model": "",
+    "mobile": False,
+}
+
 
 def _lookup_proxy_geo(proxy_server: str) -> dict:
-    """Look up geographic info for a proxy IP via ip-api.com.
-
-    Returns {timezone, latitude, longitude, country_code, locale}.
-    Cloudflare checks if the browser's timezone matches the IP's location.
-    """
+    """Look up geographic info for a proxy IP."""
     try:
-        # Extract IP from proxy server string
         ip = proxy_server.split("://")[-1].split(":")[0]
         url = f"http://ip-api.com/json/{ip}?fields=timezone,lat,lon,countryCode"
         req = urllib.request.Request(url, headers={"User-Agent": "curl/8.0"})
         with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read().decode())
-            # Map country code to locale
             locale_map = {"US": "en-US", "GB": "en-GB", "DE": "de-DE", "FR": "fr-FR",
                          "NL": "nl-NL", "CA": "en-CA", "AU": "en-AU", "JP": "ja-JP"}
             locale = locale_map.get(data.get("countryCode", "US"), "en-US")
@@ -84,14 +113,9 @@ class BrowserLauncher:
         args = get_launch_args()
         if self.useragent:
             args.append(f"--user-agent={self.useragent}")
-        # Use Chrome's NEW headless mode (--headless=new) instead of
-        # Playwright's old headless mode (headless=True).
-        # The new headless mode uses the real Chrome rendering engine and
-        # is MUCH harder for Cloudflare to detect.
-        # QIN2DIM/undetected-playwright technique.
         opts: Dict[str, Any] = {
             "headless": False,  # Don't let Playwright add old --headless flag
-            "args": args + ["--headless=new"],  # Use Chrome's new headless
+            "args": args + ["--headless=new"],  # Chrome's new headless mode
             "ignore_default_args": ["--enable-automation"],
         }
         if self.browser_path:
@@ -105,11 +129,12 @@ class BrowserLauncher:
         return pw.chromium.launch(**opts)
 
     def new_page(self, proxy: Optional[str] = None) -> Page:
-        """Create a page with geo-matched context + stealth JS.
+        """Create a page with CDP fingerprint override + stealth JS + geo-matching.
 
-        When a proxy is used, looks up the proxy IP's geographic location
-        and sets timezone, geolocation, and locale to match — preventing
-        the timezone/IP mismatch that Cloudflare detects.
+        KEY: Sends CDP Emulation.setUserAgentOverride with FULL userAgentMetadata.
+        This sets the Sec-CH-UA Client Hints headers that Cloudflare checks.
+        Without this, the UA string says "Chrome/158" but the Client Hints
+        say "HeadlessChrome" or are missing → instant bot detection.
         """
         if proxy == "auto":
             proxy = "socks5://127.0.0.1:10800"
@@ -122,7 +147,6 @@ class BrowserLauncher:
             try:
                 if proxy:
                     proxy_dict = self.parse_proxy(proxy)
-                    # Look up proxy geo-location for timezone/geolocation matching.
                     geo = _lookup_proxy_geo(proxy_dict["server"])
                     ctx = browser.new_context(
                         user_agent=self.useragent,
@@ -134,6 +158,8 @@ class BrowserLauncher:
                         locale=geo["locale"],
                         color_scheme="dark",
                         ignore_https_errors=True,
+                        screen={"width": 1920, "height": 1080},
+                        viewport={"width": 1280, "height": 800},
                     )
                     logger.info("proxy_context timezone=%s locale=%s",
                                geo["timezone"], geo["locale"])
@@ -142,9 +168,37 @@ class BrowserLauncher:
                         user_agent=self.useragent,
                         color_scheme="dark",
                         ignore_https_errors=True,
+                        screen={"width": 1920, "height": 1080},
+                        viewport={"width": 1280, "height": 800},
+                        locale="en-US",
                     )
                 ctx.add_init_script(sjs)
                 page = ctx.new_page()
+
+                # CRITICAL: CDP Emulation.setUserAgentOverride with full metadata.
+                # This is what Botright does — sets the Sec-CH-UA Client Hints
+                # that Cloudflare's Turnstile checks. Without it, the browser
+                # sends inconsistent headers (UA says Chrome/158 but Client
+                # Hints say HeadlessChrome or are missing).
+                try:
+                    cdp = ctx.new_cdp_session(page)
+                    cdp.send("Emulation.setUserAgentOverride", {
+                        "userAgent": self.useragent,
+                        "acceptLanguage": "en-US",
+                        "platform": "Linux x86_64",
+                        "userAgentMetadata": _USER_AGENT_METADATA,
+                    })
+                    # Also set Network.setUserAgentOverride (some checks use this).
+                    cdp.send("Network.setUserAgentOverride", {
+                        "userAgent": self.useragent,
+                        "acceptLanguage": "en-US",
+                        "platform": "Linux x86_64",
+                        "userAgentMetadata": _USER_AGENT_METADATA,
+                    })
+                    logger.info("cdp_ua_override set with full metadata")
+                except Exception as e:
+                    logger.warning("cdp_ua_override failed: %s", str(e)[:80])
+
                 page._stealth_context = ctx  # type: ignore[attr-defined]
                 return page
             except Exception as e:

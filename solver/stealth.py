@@ -91,6 +91,81 @@ STEALTH_JS = """
         }
         return originalToString.call(this);
     };
+
+    // === Botright/QIN2DIM puppeteer-extra-stealth evasions ===
+
+    // chrome.app — mock the chrome.app object (absent in headless)
+    if (!window.chrome) window.chrome = {};
+    if (!window.chrome.app) {
+        window.chrome.app = {
+            isInstalled: false,
+            InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' },
+            RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' },
+            getDetails: function() { return null; },
+            getIsInstalled: function() { return false; },
+        };
+    }
+
+    // chrome.csi — mock chrome.csi() (absent in headless)
+    if (!window.chrome.csi) {
+        window.chrome.csi = function() {
+            return { startE: Date.now(), onloadT: Date.now(), pageT: 0, tran: 15 };
+        };
+    }
+
+    // chrome.loadTimes — mock chrome.loadTimes() (absent in headless)
+    if (!window.chrome.loadTimes) {
+        window.chrome.loadTimes = function() {
+            return {
+                requestTime: Date.now() / 1000,
+                startLoadTime: Date.now() / 1000,
+                commitLoadTime: Date.now() / 1000,
+                finishDocumentLoadTime: Date.now() / 1000,
+                finishLoadTime: Date.now() / 1000,
+                firstPaintTime: Date.now() / 1000,
+                firstPaintAfterLoadTime: 0,
+                navigationType: 'Other',
+                wasFetchedViaSpdy: true,
+                wasNpnNegotiated: true,
+                npnNegotiatedProtocol: 'h2',
+                wasAlternateProtocolAvailable: false,
+                connectionInfo: 'h2',
+            };
+        };
+    }
+
+    // iframe.contentWindow — fix iframe.contentWindow.chrome detection
+    const originalContentWindow = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'contentWindow');
+    if (originalContentWindow) {
+        Object.defineProperty(HTMLIFrameElement.prototype, 'contentWindow', {
+            get: function() {
+                const frame = originalContentWindow.get.call(this);
+                if (frame) {
+                    try {
+                        if (!frame.chrome) frame.chrome = window.chrome;
+                    } catch (e) {}
+                }
+                return frame;
+            },
+        });
+    }
+
+    // media.codecs — fix codec support reporting (headless reports differently)
+    const originalCanPlayType = HTMLMediaElement.prototype.canPlayType;
+    HTMLMediaElement.prototype.canPlayType = function(type) {
+        const result = originalCanPlayType.call(this, type);
+        if (result === '' && type && type.includes('mp4')) return 'maybe';
+        if (result === '' && type && type.includes('avc1')) return 'probably';
+        return result;
+    };
+
+    // window.outerdimensions — fix missing outerWidth/outerHeight in headless
+    if (!window.outerWidth || window.outerWidth === 0) {
+        Object.defineProperty(window, 'outerWidth', { get: () => window.innerWidth });
+    }
+    if (!window.outerHeight || window.outerHeight === 0) {
+        Object.defineProperty(window, 'outerHeight', { get: () => window.innerHeight + 85 });
+    }
 })();
 """
 
