@@ -247,6 +247,11 @@ STEALTH_JS = """
 LAUNCH_ARGS: List[str] = [
     # Core anti-detection
     "--no-sandbox",
+    # CRITICAL: Position window at (100,100) so window.screenLeft=100.
+    # This makes the screenX/screenY fix compute screenY = clientY + 100 > 100.
+    # Without this, window.screenLeft=0 and the fix produces the same buggy values.
+    "--window-position=100,100",
+    "--window-size=1280,800",
     "--disable-blink-features=AutomationControlled",
     "--disable-features=IsolateOrigins,site-per-process,AudioServiceOutOfProcess,TranslateUI,BlinkGenPropertyTrees",
     "--enable-features=NetworkService,NetworkServiceInProcess,TrustTokens,TrustTokensAlwaysAllowIssuance",
