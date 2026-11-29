@@ -419,31 +419,22 @@ def create_app() -> FastAPI:
 
     @app.post("/challenge", tags=["solver"], dependencies=[Depends(_verify_api_key)])
     def challenge(req: 'ChallengeRequest') -> JSONResponse:
-        """Bypass a Cloudflare managed challenge page.
-
-        Navigates to the real URL, waits for the "Just a moment..."
-        interstitial to auto-resolve, and returns cookies + final URL + title.
-
-        Body: ``{"url": "https://example.com", "proxy": null, "timeout": 30}``
-        """
+        """Bypass a Cloudflare managed challenge page."""
         solver = get_solver()
         result = solver.challenge(url=req.url, proxy=req.proxy, timeout=req.timeout or 30)
+        metrics.record(result)  # Record challenge bypasses in stats.
         code = 200 if result.get("status") == "success" else 502
         return JSONResponse(status_code=code, content=result)
 
     @app.post("/hsolve", tags=["solver"], dependencies=[Depends(_verify_api_key)])
     def hsolve(req: 'HSolveRequest') -> JSONResponse:
-        """Solve an hCaptcha challenge.
-
-        Body: ``{"url": "https://example.com", "sitekey": "10000000-ffff-ffff-ffff-000000000001"}``
-
-        Returns: ``{"token": "...", "elapsed_ms": 4200, "status": "success", "captcha_type": "hcaptcha"}``
-        """
+        """Solve an hCaptcha challenge."""
         solver = get_solver()
         result = solver.hsolve(
             url=req.url, sitekey=req.sitekey,
             proxy=req.proxy, theme=req.theme, size=req.size,
         )
+        metrics.record(result)  # Record hCaptcha solves in stats too.
         if result.get("status") == "success":
             return JSONResponse(status_code=200, content=result)
         return JSONResponse(status_code=502, content=result)
