@@ -84,10 +84,14 @@ class BrowserLauncher:
         args = get_launch_args()
         if self.useragent:
             args.append(f"--user-agent={self.useragent}")
+        # Use Chrome's NEW headless mode (--headless=new) instead of
+        # Playwright's old headless mode (headless=True).
+        # The new headless mode uses the real Chrome rendering engine and
+        # is MUCH harder for Cloudflare to detect.
+        # QIN2DIM/undetected-playwright technique.
         opts: Dict[str, Any] = {
-            "headless": self.headless,
-            "args": args,
-            # Remove --enable-automation from default args (Botright technique).
+            "headless": False,  # Don't let Playwright add old --headless flag
+            "args": args + ["--headless=new"],  # Use Chrome's new headless
             "ignore_default_args": ["--enable-automation"],
         }
         if self.browser_path:
