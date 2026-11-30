@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "Turnstile Stealth",
+  "version": "1.0",
+  "description": "Patches screenX/screenY CDP bug in all frames",
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["inject.js"],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": true
+    }
+  ]
+}
