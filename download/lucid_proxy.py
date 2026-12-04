@@ -61,9 +61,9 @@ def _parse_upstreams(raw: str) -> list[tuple[str, int]]:
             try: weight = max(1, int(w))
             except: weight = 1
         out.append((url.strip().rstrip("/"), weight))
-    return out or [("https://solver.bypassx.de5.net", 1)]
+    return out or [("http://127.0.0.1:8000", 1)]
 
-UPSTREAMS_RAW     = os.getenv("UPSTREAMS", "https://solver.bypassx.de5.net")
+UPSTREAMS_RAW     = os.getenv("UPSTREAMS", "http://127.0.0.1:8000")  # solver's default port
 UPSTREAMS_PARSED  = _parse_upstreams(UPSTREAMS_RAW)
 PER_NODE_CONCURRENCY = int(os.getenv("PER_NODE_CONCURRENCY", "1"))
 MAX_QUEUE         = int(os.getenv("MAX_QUEUE", "32"))
@@ -82,9 +82,32 @@ CACHE_DIR         = os.getenv("CACHE_DIR", "/tmp/lucid_proxy_cache")
 GRACEFUL_TIMEOUT  = float(os.getenv("GRACEFUL_TIMEOUT", "30"))
 METRICS_ENABLED   = os.getenv("METRICS_ENABLED", "1") == "1"
 EWMA_ALPHA        = 0.3  # smoothing for response-time EWMA
+RATE_LIMIT        = int(os.getenv("RATE_LIMIT", "0"))  # req/min per IP; 0 = disabled
+COALESCE_ENABLED  = os.getenv("COALESCE_ENABLED", "1") == "1"  # single-flight identical solves
+LOG_JSON          = os.getenv("LOG_JSON", "0") == "1"  # match solver's JSON log format
 
-logging.basicConfig(level=LOG_LEVEL,
-    format="%(asctime)s %(levelname)-7s %(name)s | %(message)s")
+# ---------------------------------------------------------------- logging
+import uuid as _uuid
+if LOG_JSON:
+    class _JsonFormatter(logging.Formatter):
+        _SYS = ("name","msg","args","levelname","levelno","pathname","filename",
+            "module","exc_info","exc_text","stack_info","lineno","funcName",
+            "created","msecs","relativeCreated","thread","threadName",
+            "processName","process","message","asctime","taskName")
+        def format(self, r):
+            p = {"ts": round(time.time(),3), "level": r.levelname,
+                 "logger": r.name, "msg": r.getMessage()}
+            for k,v in r.__dict__.items():
+                if k not in self._SYS and not k.startswith("_"):
+                    p[k] = v
+            if r.exc_info: p["exc"] = self.formatException(r.exc_info)
+            return json.dumps(p, ensure_ascii=False, default=str)
+    _h = logging.StreamHandler()
+    _h.setFormatter(_JsonFormatter())
+    logging.basicConfig(level=LOG_LEVEL, handlers=[_h])
+else:
+    logging.basicConfig(level=LOG_LEVEL,
+        format="%(asctime)s %(levelname)-7s %(name)s | %(message)s")
 log = logging.getLogger("lucid-proxy")
 
 # ---------------------------------------------------------------- disk cache
@@ -132,6 +155,10 @@ def _build_prom_metrics():
     metrics["shed"]            = _counter("lucid_shed_total", "Requests shed (503)")
     metrics["eff_concurrency"] = _gauge("lucid_effective_concurrency", "N nodes x per_node_concurrency")
     metrics["requests"]        = _counter("lucid_requests_total", "Total /solve requests")
+    metrics["coalesced"]       = _counter("lucid_coalesced_total",
+        "Concurrent identical requests that shared an in-flight solve")
+    metrics["rate_limited"]    = _counter("lucid_rate_limited_total",
+        "Requests rejected by rate limiter (429)")
     _prom = metrics
     return _prom
 
@@ -248,10 +275,82 @@ class Pool:
 
 # globals
 stats_global = {"requests_total": 0, "cache_hits": 0, "cache_misses": 0,
-                "shed": 0, "all_nodes_open": 0}
+                "shed": 0, "all_nodes_open": 0,
+                "coalesced": 0, "rate_limited": 0}
 cache: dict[str, CacheEntry] = {}  # in-memory fallback / mirror
 pool: Pool | None = None
 client: httpx.AsyncClient | None = None
+
+# ---------------------------------------------------------------- coalescing
+# Single-flight: if N concurrent requests arrive for the same cache key,
+# only ONE goes upstream; the rest await the same future and share the result.
+_inflight: dict[str, asyncio.Future] = {}
+_inflight_lock = asyncio.Lock()
+
+async def coalesce_or_solve(key: str, solve_fn, body: dict, api_key=None):
+    """If a solve for this key is already in-flight, await its result.
+    Otherwise, register a new future and run the solve."""
+    if not COALESCE_ENABLED or key is None:
+        return await solve_fn(body, api_key=api_key)
+    async with _inflight_lock:
+        existing = _inflight.get(key)
+        if existing is not None and not existing.done():
+            stats_global["coalesced"] += 1
+            if _prom: _prom["coalesced"].inc()
+            log.info("coalesce: key=%s... shared in-flight solve", key[:12])
+            # wait for the in-flight solve, but return a fresh JSONResponse
+            # so we don't share the same response object
+            result = await existing
+            if isinstance(result, JSONResponse):
+                # rebuild from the same body
+                import json as _j
+                raw = _j.loads(result.body)
+                out = dict(raw)
+                out["_cache"] = "coalesced"
+                return JSONResponse(out)
+            return result
+        # no in-flight; create a future and run the solve
+        fut = asyncio.get_event_loop().create_future()
+        _inflight[key] = fut
+    try:
+        result = await solve_fn(body, api_key=api_key)
+        if not fut.done():
+            fut.set_result(result)
+        return result
+    except Exception as e:
+        if not fut.done():
+            fut.set_exception(e)
+        raise
+    finally:
+        async with _inflight_lock:
+            _inflight.pop(key, None)
+
+# ---------------------------------------------------------------- rate limiter
+class TokenBucket:
+    """Simple per-IP token bucket. RATE_LIMIT tokens per 60s, refill continuously."""
+    def __init__(self, rate_per_min: int):
+        self.rate = rate_per_min
+        self.capacity = rate_per_min
+        self.tokens: dict[str, list] = {}  # ip -> [tokens, last_refill_ts]
+        self._lock = asyncio.Lock()
+    async def allow(self, ip: str) -> bool:
+        if self.rate <= 0: return True  # disabled
+        async with self._lock:
+            now = time.time()
+            if ip not in self.tokens:
+                self.tokens[ip] = [float(self.capacity), now]
+            t, last = self.tokens[ip]
+            # refill
+            elapsed = now - last
+            t = min(self.capacity, t + elapsed * (self.rate / 60.0))
+            if t < 1.0:
+                self.tokens[ip] = [t, now]
+                return False
+            t -= 1.0
+            self.tokens[ip] = [t, now]
+            return True
+
+_bucket = TokenBucket(RATE_LIMIT)
 
 # ---------------------------------------------------------------- helpers
 def cache_key(body: dict) -> str:
@@ -490,14 +589,16 @@ async def lifespan(app: FastAPI):
     pool = Pool(UPSTREAMS_PARSED)
     log.warning("proxy v3 up: %d nodes, per_node_concurrency=%d, max_queue=%d, "
                 "cache_ttl=%d, effective_concurrency=%d, disk_cache=%s, "
-                "metrics=%s, auth=%s",
+                "metrics=%s, auth=%s, coalesce=%s, rate_limit=%s/min",
                 len(pool.nodes), PER_NODE_CONCURRENCY, MAX_QUEUE, CACHE_TTL,
                 len(pool.nodes) * PER_NODE_CONCURRENCY,
                 "on" if _disk else "off",
                 "on" if _prom else "off",
                 "proxy+upstream" if (PROXY_API_KEY and UPSTREAM_API_KEY)
                     else "upstream" if UPSTREAM_API_KEY
-                    else "proxy" if PROXY_API_KEY else "off")
+                    else "proxy" if PROXY_API_KEY else "off",
+                "on" if COALESCE_ENABLED else "off",
+                RATE_LIMIT if RATE_LIMIT > 0 else "off")
     for n in pool.nodes:
         asyncio.create_task(per_node_health_loop(n))
         asyncio.create_task(per_node_recovery_loop(n))
@@ -552,15 +653,43 @@ async def check_proxy_auth(request: Request) -> Optional[str]:
 # ---------------------------------------------------------------- endpoints
 @app.post("/solve")
 async def p_solve(request: Request) -> JSONResponse:
+    # generate request ID for tracing
+    req_id = request.headers.get("X-Request-ID") or _uuid.uuid4().hex[:12]
+    client_ip = request.client.host if request.client else "unknown"
+
     try: body = await request.json()
     except Exception:
-        return JSONResponse({"error": "invalid json"}, status_code=400)
+        return JSONResponse({"error": "invalid json", "request_id": req_id},
+                            status_code=400, headers={"X-Request-ID": req_id})
     for f in ("url","sitekey"):
         if not body.get(f):
-            return JSONResponse({"error": f"missing field: {f}"}, status_code=400)
+            return JSONResponse({"error": f"missing field: {f}", "request_id": req_id},
+                                status_code=400, headers={"X-Request-ID": req_id})
     body.setdefault("widget_type", "managed")
+
+    # auth check
     api_key = await check_proxy_auth(request)
-    return await do_solve(body, api_key=api_key)
+
+    # rate limiting
+    if not await _bucket.allow(client_ip):
+        stats_global["rate_limited"] += 1
+        if _prom: _prom["rate_limited"].inc()
+        log.warning("rate_limited ip=%s req_id=%s", client_ip, req_id)
+        return JSONResponse(
+            {"error": "rate limit exceeded", "retry_after": 60, "request_id": req_id},
+            status_code=429, headers={"Retry-After": "60", "X-Request-ID": req_id})
+
+    # coalescing: if the same challenge is already being solved, share the result
+    use_cache = not body.get("proxy")
+    ckey = cache_key(body) if use_cache else None
+    log.info("solve req_id=%s ip=%s sitekey=%s cdata=%s",
+             req_id, client_ip, body.get("sitekey","")[:14], body.get("cdata","-"))
+
+    result = await coalesce_or_solve(ckey, do_solve, body, api_key=api_key)
+    # attach request ID to response
+    if isinstance(result, JSONResponse):
+        result.headers["X-Request-ID"] = req_id
+    return result
 
 @app.get("/health")
 async def p_health() -> JSONResponse:
@@ -613,6 +742,11 @@ async def p_stats() -> JSONResponse:
                   "misses": stats_global["cache_misses"],
                   "hit_rate_pct": round(100 * stats_global["cache_hits"] /
                       max(1, stats_global["cache_hits"] + stats_global["cache_misses"]), 1)},
+        "coalescing": {"enabled": COALESCE_ENABLED,
+                       "coalesced": stats_global.get("coalesced", 0),
+                       "in_flight_now": len(_inflight)},
+        "rate_limiting": {"rate_per_min": RATE_LIMIT,
+                          "rejected": stats_global.get("rate_limited", 0)},
         "nodes": nodes,
         "aggregate_upstream": {"ok": total_ok, "fail": total_fail},
         "config": {"nodes": len(pool.nodes),
@@ -625,7 +759,10 @@ async def p_stats() -> JSONResponse:
                    "max_retries": MAX_RETRIES,
                    "graceful_timeout": GRACEFUL_TIMEOUT,
                    "proxy_auth": bool(PROXY_API_KEY),
-                   "upstream_auth": bool(UPSTREAM_API_KEY)},
+                   "upstream_auth": bool(UPSTREAM_API_KEY),
+                   "coalesce": COALESCE_ENABLED,
+                   "rate_limit_per_min": RATE_LIMIT,
+                   "log_json": LOG_JSON},
     })
 
 @app.post("/drain")
