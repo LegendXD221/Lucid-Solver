@@ -1,0 +1,55 @@
+# ---------------------------------------------------------------------------
+# Lucid Solver Proxy - systemd unit
+# Runs alongside lucid-solver.service. Auto-starts on boot, auto-restarts.
+#
+# Install:
+#   sudo cp lucid-proxy.service /etc/systemd/system/
+#   sudo cp scripts/lucid_proxy.py /opt/lucid-solver/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now lucid-proxy
+#   journalctl -u lucid-proxy -f
+#
+# The proxy points at the local solver (default :8000) and load-balances
+# across WORKERS x POOL_SIZE concurrent solves. Adjust UPSTREAMS and
+# PER_NODE_CONCURRENCY below to match your solver's .env.
+# ---------------------------------------------------------------------------
+
+[Unit]
+Description=Lucid Solver Proxy (multi-upstream load balancer)
+After=lucid-solver.service
+Wants=lucid-solver.service
+
+[Service]
+Type=simple
+User=lucid
+Group=lucid
+WorkingDirectory=/opt/lucid-solver
+
+# Point at the local solver. PER_NODE_CONCURRENCY should match
+# WORKERS x POOL_SIZE from the solver's .env (default 4 x 2 = 8).
+Environment=UPSTREAMS=http://127.0.0.1:8000
+Environment=PER_NODE_CONCURRENCY=8
+Environment=MAX_QUEUE=64
+Environment=CACHE_TTL=280
+Environment=PORT=8787
+Environment=GRACEFUL_TIMEOUT=30
+Environment=METRICS_ENABLED=1
+Environment=CACHE_DIR=/opt/lucid-solver/.cache/proxy
+# If the solver has API_KEY set in its .env, set the same here:
+# Environment=UPSTREAM_API_KEY=your-key-here
+# Optionally protect the proxy itself:
+# Environment=PROXY_API_KEY=your-proxy-key
+
+EnvironmentFile=-/opt/lucid-solver/.env
+
+ExecStart=/usr/bin/python3 /opt/lucid-solver/lucid_proxy.py
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=35s
+KillSignal=SIGTERM
+SuccessExitStatus=143
+
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

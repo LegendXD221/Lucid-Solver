@@ -42,29 +42,36 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# Install Python deps.
+# Install Python deps + supervisord (for running solver + proxy together).
 COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir -r /app/requirements.txt
+RUN pip install --no-cache-dir -r /app/requirements.txt \
+        prometheus-client diskcache \
+    && apt-get update && apt-get install -y --no-install-recommends supervisor \
+    && rm -rf /var/lib/apt/lists/*
 
-# Application code.
+# Application code + proxy + supervisord config.
 COPY solver /app/solver
+COPY scripts/lucid_proxy.py /app/lucid_proxy.py
 COPY start.sh /app/start.sh
+COPY supervisord.conf /etc/supervisord.conf
 COPY .env.example /app/.env.example
 
 # Non-root user.
 RUN groupadd --system --gid 1001 lucid \
     && useradd --system --uid 1001 --gid lucid --home-dir /home/lucid \
        --create-home --shell /usr/sbin/nologin lucid \
-    && mkdir -p /home/lucid/.cache /home/lucid/.config \
+    && mkdir -p /home/lucid/.cache /home/lucid/.config /app/.cache/proxy \
     && chown -R lucid:lucid /app /home/lucid \
     && chmod +x /app/start.sh
 
 USER lucid
 
-EXPOSE 8000
+# Solver on :8000, proxy on :8787.
+EXPOSE 8000 8787
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:8000/health || exit 1
+    CMD curl -fsS http://127.0.0.1:8787/health || exit 1
 
 ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["/app/start.sh"]
+# supervisord runs both solver + proxy; they auto-start and auto-restart.
+CMD ["/usr/bin/supervisord", "-c", "/etc/supervisord.conf"]
