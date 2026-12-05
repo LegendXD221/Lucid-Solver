@@ -32,6 +32,7 @@ ProtectHome=true
 PrivateTmp=true
 ReadWritePaths=/opt/lucid-solver /tmp
 
+# Create venv on first run; start.sh handles this.
 ExecStart=/opt/lucid-solver/start.sh
 Restart=on-failure
 RestartSec=5s
@@ -41,6 +42,8 @@ SuccessExitStatus=130
 
 # Allow enough file descriptors for multiple Chromium workers.
 LimitNOFILE=65536
+# Allow more inotify watches (Chrome opens many files).
+LimitINotify=1024
 
 [Install]
 WantedBy=multi-user.target
