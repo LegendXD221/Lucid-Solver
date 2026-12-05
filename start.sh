@@ -22,6 +22,8 @@ HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8000}"
 WORKERS="${WORKERS:-4}"
 LOG_LEVEL="${LOG_LEVEL:-info}"
+# Force lowercase — uvicorn rejects 'INFO', only accepts 'info'
+LOG_LEVEL="${LOG_LEVEL,,}"
 VENV_DIR="${VENV_DIR:-.venv}"
 
 # --- Raise file descriptor limit (fixes "Too many open files" from Chrome) ---
