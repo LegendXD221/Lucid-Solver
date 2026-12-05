@@ -84,7 +84,10 @@ METRICS_ENABLED   = os.getenv("METRICS_ENABLED", "1") == "1"
 EWMA_ALPHA        = 0.3  # smoothing for response-time EWMA
 RATE_LIMIT        = int(os.getenv("RATE_LIMIT", "0"))  # req/min per IP; 0 = disabled
 COALESCE_ENABLED  = os.getenv("COALESCE_ENABLED", "1") == "1"  # single-flight identical solves
+COALESCE_GRACE_MS = int(os.getenv("COALESCE_GRACE_MS", "500"))  # keep future alive briefly after completion
 LOG_JSON          = os.getenv("LOG_JSON", "0") == "1"  # match solver's JSON log format
+WIDGET_FALLBACK   = os.getenv("WIDGET_FALLBACK", "1") == "1"  # auto-try other widget types on failure
+STALE_WHILE_REVALIDATE = os.getenv("STALE_REVALIDATE", "1") == "1"  # serve stale + refresh in background
 
 # ---------------------------------------------------------------- logging
 import uuid as _uuid
@@ -289,7 +292,11 @@ _inflight_lock = asyncio.Lock()
 
 async def coalesce_or_solve(key: str, solve_fn, body: dict, api_key=None):
     """If a solve for this key is already in-flight, await its result.
-    Otherwise, register a new future and run the solve."""
+    Otherwise, register a new future and run the solve.
+
+    The future stays in _inflight for COALESCE_GRACE_MS after completion
+    so concurrent requests that arrive within the grace window still share
+    the result instead of firing a duplicate upstream call."""
     if not COALESCE_ENABLED or key is None:
         return await solve_fn(body, api_key=api_key)
     async with _inflight_lock:
@@ -297,18 +304,35 @@ async def coalesce_or_solve(key: str, solve_fn, body: dict, api_key=None):
         if existing is not None and not existing.done():
             stats_global["coalesced"] += 1
             if _prom: _prom["coalesced"].inc()
-            log.info("coalesce: key=%s... shared in-flight solve", key[:12])
-            # wait for the in-flight solve, but return a fresh JSONResponse
-            # so we don't share the same response object
+            log.debug("coalesce: key=%s... shared in-flight solve", key[:12])
             result = await existing
             if isinstance(result, JSONResponse):
-                # rebuild from the same body
                 import json as _j
-                raw = _j.loads(result.body)
-                out = dict(raw)
-                out["_cache"] = "coalesced"
-                return JSONResponse(out)
+                try:
+                    raw = _j.loads(result.body)
+                    out = dict(raw)
+                    out["_cache"] = "coalesced"
+                    # DON'T copy headers — Content-Length must be recomputed
+                    # for the new body to avoid LocalProtocolError
+                    return JSONResponse(out, status_code=result.status_code)
+                except Exception:
+                    return result
             return result
+        # check for a recently-completed result (grace window)
+        if existing is not None and existing.done():
+            try:
+                result = existing.result()
+                stats_global["coalesced"] += 1
+                if _prom: _prom["coalesced"].inc()
+                if isinstance(result, JSONResponse):
+                    import json as _j
+                    raw = _j.loads(result.body)
+                    out = dict(raw)
+                    out["_cache"] = "coalesced"
+                    return JSONResponse(out, status_code=result.status_code)
+                return result
+            except Exception:
+                pass  # the old future errored; start fresh
         # no in-flight; create a future and run the solve
         fut = asyncio.get_event_loop().create_future()
         _inflight[key] = fut
@@ -322,8 +346,13 @@ async def coalesce_or_solve(key: str, solve_fn, body: dict, api_key=None):
             fut.set_exception(e)
         raise
     finally:
-        async with _inflight_lock:
-            _inflight.pop(key, None)
+        # keep the future in _inflight for a grace period so concurrent
+        # requests that arrive just after completion can still share it
+        async def _cleanup():
+            await asyncio.sleep(COALESCE_GRACE_MS / 1000.0)
+            async with _inflight_lock:
+                _inflight.pop(key, None)
+        asyncio.create_task(_cleanup())
 
 # ---------------------------------------------------------------- rate limiter
 class TokenBucket:
@@ -398,7 +427,6 @@ async def call_node(node: Upstream, body: dict,
                     api_key: Optional[str] = None) -> tuple[int, dict]:
     assert client is not None
     headers = {}
-    # forward API key: per-request header takes precedence over env default
     key = api_key or UPSTREAM_API_KEY
     if key:
         headers["X-API-Key"] = key
@@ -412,12 +440,19 @@ async def call_node(node: Upstream, body: dict,
         except Exception: data = {"error": f"non-json, http {r.status_code}"}
         return r.status_code, data
     except httpx.TimeoutException:
-        node.record_latency(PER_CALL_TIMEOUT * 1000)
+        # actual elapsed, not the full timeout — avoids inflating EWMA
+        dt_ms = (time.perf_counter() - t0) * 1000
+        node.record_latency(dt_ms)
         return 0, {"error": "timeout", "_kind": "timeout"}
     except httpx.HTTPError as e:
-        node.record_latency(PER_CALL_TIMEOUT * 1000)
+        # connection refused, DNS failure, etc — record ACTUAL elapsed time
+        # (near-instant for connection refused), not the full timeout
+        dt_ms = (time.perf_counter() - t0) * 1000
+        node.record_latency(dt_ms)
         return 0, {"error": f"http: {e!r}", "_kind": "http"}
     except Exception as e:
+        dt_ms = (time.perf_counter() - t0) * 1000
+        if dt_ms > 0: node.record_latency(dt_ms)
         return 0, {"error": f"{e!r}", "_kind": "other"}
 
 async def node_health(node: Upstream) -> dict | None:
@@ -450,23 +485,96 @@ def _update_prom_gauges() -> None:
     _prom["eff_concurrency"].set(len(pool.nodes) * PER_NODE_CONCURRENCY)
 
 # ---------------------------------------------------------------- solve flow
+# Widget types to try in fallback order (managed is most common)
+_WIDGET_FALLBACK_ORDER = ["managed", "non-interactive", "invisible"]
+
+def _cache_get_stale(key: str) -> Optional[CacheEntry]:
+    """Like cache_get but returns entries even if expired (for stale-while-revalidate)."""
+    # disk
+    if _disk is not None:
+        try:
+            raw = _disk.get(key)
+            if raw:
+                entry = json.loads(raw)
+                return CacheEntry(entry["token"], entry["body"], entry["expires_at"])
+        except Exception:
+            pass
+    return cache.get(key)
+
+async def _background_refresh(key: str, body: dict, api_key=None):
+    """Refresh a stale cache entry in the background (fire-and-forget)."""
+    try:
+        log.info("background_refresh: key=%s...", key[:12])
+        # do a fresh solve (bypassing cache) and update it
+        result = await _do_solve_internal(body, api_key=api_key, skip_cache=True)
+        if isinstance(result, JSONResponse) and result.status_code == 200:
+            log.info("background_refresh: key=%s... refreshed", key[:12])
+    except Exception as e:
+        log.warning("background_refresh failed: %r", e)
+
 async def do_solve(body: dict, api_key: Optional[str] = None) -> JSONResponse:
     stats_global["requests_total"] += 1
     if _prom: _prom["requests"].inc()
 
-    # 1. shared cache
+    # 1. shared cache (with stale-while-revalidate)
     use_cache = not body.get("proxy")
     key = cache_key(body) if use_cache else None
     if key:
-        cached = cache_get(key)
+        cached = cache_get(key)  # fresh (not expired)
         if cached:
             stats_global["cache_hits"] += 1
             if _prom: _prom["cache_hits"].inc()
             out = dict(cached.body); out["_cache"] = "hit"
             _update_prom_gauges()
             return JSONResponse(out)
+        # stale-while-revalidate: serve stale entry + refresh in background
+        if STALE_WHILE_REVALIDATE:
+            stale = _cache_get_stale(key)
+            if stale and stale.expires_at > time.time() - CACHE_TTL * 2:
+                # serve stale but kick off a background refresh
+                stats_global["cache_hits"] += 1
+                if _prom: _prom["cache_hits"].inc()
+                out = dict(stale.body); out["_cache"] = "stale"
+                asyncio.create_task(_background_refresh(key, body, api_key))
+                _update_prom_gauges()
+                return JSONResponse(out)
     stats_global["cache_misses"] += 1
     if _prom: _prom["cache_misses"].inc()
+
+    return await _do_solve_internal(body, api_key=api_key, key=key)
+
+async def _do_solve_internal(body: dict, api_key: Optional[str] = None,
+                             key: Optional[str] = None,
+                             skip_cache: bool = False) -> JSONResponse:
+    """Core solve logic with widget_type fallback + retry across nodes."""
+
+    # determine widget types to try
+    requested_wt = body.get("widget_type", "managed")
+    if WIDGET_FALLBACK and requested_wt == "managed":
+        widget_types_to_try = _WIDGET_FALLBACK_ORDER
+    else:
+        widget_types_to_try = [requested_wt]
+
+    last_error = None
+    for wt in widget_types_to_try:
+        body_try = dict(body)
+        body_try["widget_type"] = wt
+        result = await _do_solve_one_widget(body_try, api_key=api_key, key=key,
+                                            skip_cache=skip_cache)
+        if isinstance(result, JSONResponse) and result.status_code == 200:
+            return result
+        # if it was a 503 (all nodes unhealthy) or 502 (retries exhausted),
+        # try the next widget type
+        if isinstance(result, JSONResponse) and result.status_code in (503, 502):
+            last_error = result
+            continue
+        # for other errors (400, 429), return immediately
+        return result
+    return last_error or JSONResponse({"error": "all widget types failed"},
+                                      status_code=502)
+
+async def _do_solve_one_widget(body: dict, api_key=None, key=None,
+                               skip_cache=False) -> JSONResponse:
 
     # 2. admission control
     try:
@@ -525,8 +633,12 @@ async def do_solve(body: dict, api_key: Optional[str] = None) -> JSONResponse:
                     node.stats.ok += 1; node.stats.last_ok = time.time()
                     await node.breaker.record_success()
                     if _prom: _prom["node_ok"].labels(node=f"node{node.idx}").inc()
-                    if key:
-                        cache_put(key, data.get("token",""), data)
+                    # cache under the key matching THIS body_try (which may
+                    # have a different widget_type than the original request
+                    # if fallback was used)
+                    if not body.get("proxy") and not skip_cache:
+                        actual_key = cache_key(body)
+                        cache_put(actual_key, data.get("token",""), data)
                     out = dict(data)
                     out["_cache"] = "miss"; out["_attempts"] = attempt + 1
                     out["_node"] = f"node{node.idx}"
@@ -585,7 +697,11 @@ async def lifespan(app: FastAPI):
     if METRICS_ENABLED and _prom is None:
         _prom = _build_prom_metrics()
         if _prom: log.info("prometheus /metrics enabled")
-    client = httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=10.0))
+    client = httpx.AsyncClient(
+        timeout=httpx.Timeout(90.0, connect=10.0),
+        limits=httpx.Limits(max_connections=200, max_keepalive_connections=50,
+                           keepalive_expiry=30.0),
+    )
     pool = Pool(UPSTREAMS_PARSED)
     log.warning("proxy v3 up: %d nodes, per_node_concurrency=%d, max_queue=%d, "
                 "cache_ttl=%d, effective_concurrency=%d, disk_cache=%s, "
