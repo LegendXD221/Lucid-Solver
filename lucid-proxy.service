@@ -35,6 +35,10 @@ Environment=PORT=8787
 Environment=GRACEFUL_TIMEOUT=30
 Environment=METRICS_ENABLED=1
 Environment=CACHE_DIR=/opt/lucid-solver/.cache/proxy
+# Disk safety: cap cache at 200MB, evict expired entries every 60s
+Environment=CACHE_SIZE_LIMIT=209715200
+Environment=EVICT_INTERVAL=60
+Environment=DISK_WARN_PCT=80
 # If the solver has API_KEY set in its .env, set the same here:
 # Environment=UPSTREAM_API_KEY=your-key-here
 # Optionally protect the proxy itself:

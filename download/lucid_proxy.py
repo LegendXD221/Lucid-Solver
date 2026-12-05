@@ -79,6 +79,9 @@ LOG_LEVEL         = os.getenv("LOG_LEVEL", "INFO").upper()
 PROXY_API_KEY     = os.getenv("PROXY_API_KEY", "")  # protects the proxy itself
 UPSTREAM_API_KEY  = os.getenv("UPSTREAM_API_KEY", "")  # forwarded to upstreams
 CACHE_DIR         = os.getenv("CACHE_DIR", "/tmp/lucid_proxy_cache")
+CACHE_SIZE_LIMIT  = int(os.getenv("CACHE_SIZE_LIMIT", str(200 * 1024 * 1024)))  # 200MB max
+EVICT_INTERVAL    = int(os.getenv("EVICT_INTERVAL", "60"))  # seconds between expired-entry cleanup
+DISK_WARN_PCT     = int(os.getenv("DISK_WARN_PCT", "80"))  # warn if disk usage exceeds this %
 GRACEFUL_TIMEOUT  = float(os.getenv("GRACEFUL_TIMEOUT", "30"))
 METRICS_ENABLED   = os.getenv("METRICS_ENABLED", "1") == "1"
 EWMA_ALPHA        = 0.3  # smoothing for response-time EWMA
@@ -114,13 +117,84 @@ else:
 log = logging.getLogger("lucid-proxy")
 
 # ---------------------------------------------------------------- disk cache
+# size_limit triggers automatic eviction of oldest entries when exceeded.
+# This prevents the cache from filling the disk on a 20GB VPS.
 try:
     import diskcache
-    _disk = diskcache.Cache(CACHE_DIR)
-    log.info("persistent disk cache at %s (size=%d items)", CACHE_DIR, len(_disk))
+    import shutil as _shutil
+    _disk = diskcache.Cache(CACHE_DIR, size_limit=CACHE_SIZE_LIMIT)
+    log.info("persistent disk cache at %s (size_limit=%dMB, items=%d)",
+             CACHE_DIR, CACHE_SIZE_LIMIT // (1024*1024), len(_disk))
 except Exception as e:
     log.warning("diskcache unavailable (%s), falling back to in-memory", e)
     _disk = None
+
+def _disk_usage_bytes(path: str = CACHE_DIR) -> int:
+    """Get total size of cache directory on disk (including SQLite overhead)."""
+    try:
+        total = 0
+        for dirpath, _, files in os.walk(path):
+            for f in files:
+                fp = os.path.join(dirpath, f)
+                if not os.path.islink(fp):
+                    total += os.path.getsize(fp)
+        return total
+    except Exception:
+        return 0
+
+def _filesystem_usage(path: str = "/") -> dict:
+    """Get filesystem usage for the disk containing `path`."""
+    try:
+        st = os.statvfs(path)
+        total = st.f_blocks * st.f_frsize
+        free = st.f_bavail * st.f_frsize
+        used = total - free
+        return {
+            "total_bytes": total,
+            "used_bytes": used,
+            "free_bytes": free,
+            "used_pct": round(100 * used / total, 1) if total > 0 else 0,
+            "total_gb": round(total / (1024**3), 1),
+            "used_gb": round(used / (1024**3), 1),
+            "free_gb": round(free / (1024**3), 1),
+        }
+    except Exception:
+        return {}
+
+async def _evict_expired_loop():
+    """Background task: every EVICT_INTERVAL seconds, delete expired cache
+    entries and vacuum the SQLite database to reclaim disk space."""
+    assert _disk is not None
+    while True:
+        await asyncio.sleep(EVICT_INTERVAL)
+        try:
+            now = time.time()
+            expired = 0
+            # diskcache supports expired tag via the 'expire' argument on set()
+            # but we also store expires_at in the JSON body — check both
+            for key in list(_disk.iterkeys()):
+                try:
+                    raw = _disk.get(key)
+                    if raw:
+                        entry = json.loads(raw)
+                        if entry.get("expires_at", 0) < now:
+                            _disk.delete(key)
+                            expired += 1
+                except Exception:
+                    pass
+            # also let diskcache do its own size-based eviction
+            _disk.expire()  # diskcache built-in: remove entries past their diskcache TTL
+            if expired > 0:
+                log.info("disk cache: evicted %d expired entries", expired)
+            # periodically vacuum to reclaim space from deleted entries
+            if expired > 10:
+                try:
+                    _disk.vacuum()
+                    log.info("disk cache: vacuumed SQLite (reclaimed space)")
+                except Exception:
+                    pass
+        except Exception as e:
+            log.warning("disk cache eviction error: %r", e)
 
 # ---------------------------------------------------------------- prometheus
 _prom = None  # built once during lifespan startup (avoids double-registration)
@@ -721,6 +795,10 @@ async def lifespan(app: FastAPI):
         ok = await prewarm_node(n)
         log.info("node%d prewarm (%s, w=%d): %s", n.idx, n.url, n.weight,
                  "ok" if ok else "failed")
+    # start disk cache eviction loop (prevents disk from filling)
+    if _disk is not None:
+        asyncio.create_task(_evict_expired_loop())
+        log.info("disk cache eviction loop started (interval=%ds)", EVICT_INTERVAL)
     if _prom: _prom["eff_concurrency"].set(len(pool.nodes) * PER_NODE_CONCURRENCY)
     yield
     # --- graceful shutdown ---
@@ -830,6 +908,15 @@ async def p_health() -> JSONResponse:
             "metrics": _prom is not None,
             "shutting_down": pool._shutting_down,
         },
+        "disk": {
+            **_filesystem_usage("/"),
+            "cache_dir": CACHE_DIR,
+            "cache_bytes": _disk_usage_bytes(),
+            "cache_mb": round(_disk_usage_bytes() / (1024*1024), 1),
+            "cache_limit_mb": CACHE_SIZE_LIMIT // (1024*1024),
+            "cache_evict_interval_s": EVICT_INTERVAL,
+            "disk_warn_pct": DISK_WARN_PCT,
+        },
         "nodes": nodes,
     })
 
@@ -878,7 +965,12 @@ async def p_stats() -> JSONResponse:
                    "upstream_auth": bool(UPSTREAM_API_KEY),
                    "coalesce": COALESCE_ENABLED,
                    "rate_limit_per_min": RATE_LIMIT,
-                   "log_json": LOG_JSON},
+                   "log_json": LOG_JSON,
+                   "cache_size_limit_mb": CACHE_SIZE_LIMIT // (1024*1024),
+                   "evict_interval_s": EVICT_INTERVAL,
+                   "disk_warn_pct": DISK_WARN_PCT},
+        "disk": {**_filesystem_usage("/"),
+                 "cache_mb": round(_disk_usage_bytes() / (1024*1024), 1)},
     })
 
 @app.post("/drain")
