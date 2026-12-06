@@ -65,6 +65,12 @@ def _parse_upstreams(raw: str) -> list[tuple[str, int]]:
 
 UPSTREAMS_RAW     = os.getenv("UPSTREAMS", "http://127.0.0.1:8000")  # solver's default port
 UPSTREAMS_PARSED  = _parse_upstreams(UPSTREAMS_RAW)
+# Cloud solver API keys — when set, the proxy uses them as fallback upstreams
+# for unlimited throughput. Local solver is always tried first (free + fast).
+CAPSOLVER_KEY     = os.getenv("CAPSOLVER_KEY", "")    # capsolver.com API key
+TWOCAPTCHA_KEY    = os.getenv("TWOCAPTCHA_KEY", "")   # 2captcha.com API key
+CLOUD_TIMEOUT     = int(os.getenv("CLOUD_TIMEOUT", "30"))  # max seconds to wait for cloud solve
+CLOUD_MAX_CONCURRENCY = int(os.getenv("CLOUD_MAX_CONCURRENCY", "50"))  # parallel cloud solves
 PER_NODE_CONCURRENCY = int(os.getenv("PER_NODE_CONCURRENCY", "1"))
 MAX_QUEUE         = int(os.getenv("MAX_QUEUE", "32"))
 QUEUE_TIMEOUT     = float(os.getenv("QUEUE_TIMEOUT", "30"))
@@ -478,6 +484,131 @@ class TokenBucket:
 
 _bucket = TokenBucket(RATE_LIMIT)
 
+# ---------------------------------------------------------------- cloud solvers
+# CapSolver and 2Captcha as fallback upstreams for unlimited throughput.
+# The proxy tries local solvers first (free + fast). If all local nodes are
+# saturated or breaker-open, it falls back to cloud APIs which have massive
+# browser farms and can handle 90+ solves/second.
+
+_cloud_semaphore = asyncio.Semaphore(CLOUD_MAX_CONCURRENCY)
+_cloud_stats = {"capsolver_ok": 0, "capsolver_fail": 0,
+                "twocaptcha_ok": 0, "twocaptcha_fail": 0}
+
+async def solve_capsolver(body: dict) -> tuple[int, dict]:
+    """Solve via CapSolver API. Returns (status, body) like call_node."""
+    if not CAPSOLVER_KEY:
+        return 0, {"error": "CAPSOLVER_KEY not set", "_kind": "other"}
+    async with _cloud_semaphore:
+        try:
+            # Step 1: create task
+            task_req = {
+                "clientKey": CAPSOLVER_KEY,
+                "task": {
+                    "type": "AntiTurnstileTaskProxyLess",
+                    "websiteURL": body.get("url", ""),
+                    "websiteKey": body.get("sitekey", ""),
+                }
+            }
+            r = await client.post("https://api.capsolver.com/createTask",
+                                  json=task_req, timeout=15)
+            data = r.json()
+            if data.get("errorId"):
+                _cloud_stats["capsolver_fail"] += 1
+                return 0, {"error": f"capsolver: {data.get('errorDescription','?')}",
+                           "_kind": "other"}
+            task_id = data.get("taskId")
+            if not task_id:
+                _cloud_stats["capsolver_fail"] += 1
+                return 0, {"error": "capsolver: no taskId", "_kind": "other"}
+
+            # Step 2: poll for result
+            deadline = time.time() + CLOUD_TIMEOUT
+            while time.time() < deadline:
+                await asyncio.sleep(2)
+                r = await client.post("https://api.capsolver.com/getTaskResult",
+                    json={"clientKey": CAPSOLVER_KEY, "taskId": task_id}, timeout=15)
+                d = r.json()
+                if d.get("status") == "ready":
+                    token = d.get("solution", {}).get("token", "")
+                    if token:
+                        _cloud_stats["capsolver_ok"] += 1
+                        return 200, {"token": token, "elapsed_ms": 0,
+                                     "status": "success", "attempts": 1,
+                                     "widget_type": body.get("widget_type","managed"),
+                                     "proxy_used": None, "error": None}
+                if d.get("errorId"):
+                    _cloud_stats["capsolver_fail"] += 1
+                    return 0, {"error": f"capsolver: {d.get('errorDescription','?')}",
+                               "_kind": "other"}
+            _cloud_stats["capsolver_fail"] += 1
+            return 0, {"error": "capsolver: timeout", "_kind": "timeout"}
+        except Exception as e:
+            _cloud_stats["capsolver_fail"] += 1
+            return 0, {"error": f"capsolver: {e!r}", "_kind": "other"}
+
+async def solve_2captcha(body: dict) -> tuple[int, dict]:
+    """Solve via 2Captcha API. Returns (status, body) like call_node."""
+    if not TWOCAPTCHA_KEY:
+        return 0, {"error": "TWOCAPTCHA_KEY not set", "_kind": "other"}
+    async with _cloud_semaphore:
+        try:
+            # Step 1: submit
+            r = await client.post("https://api.2captcha.com/createTask", json={
+                "clientKey": TWOCAPTCHA_KEY,
+                "task": {
+                    "type": "TurnstileTaskProxyless",
+                    "websiteURL": body.get("url", ""),
+                    "websiteKey": body.get("sitekey", ""),
+                }
+            }, timeout=15)
+            data = r.json()
+            if data.get("errorId"):
+                _cloud_stats["twocaptcha_fail"] += 1
+                return 0, {"error": f"2captcha: {data.get('errorDescription','?')}",
+                           "_kind": "other"}
+            task_id = data.get("taskId")
+            if not task_id:
+                _cloud_stats["twocaptcha_fail"] += 1
+                return 0, {"error": "2captcha: no taskId", "_kind": "other"}
+
+            # Step 2: poll
+            deadline = time.time() + CLOUD_TIMEOUT
+            while time.time() < deadline:
+                await asyncio.sleep(3)
+                r = await client.post("https://api.2captcha.com/getTaskResult",
+                    json={"clientKey": TWOCAPTCHA_KEY, "taskId": task_id}, timeout=15)
+                d = r.json()
+                if d.get("status") == "ready":
+                    token = d.get("solution", {}).get("token", "")
+                    if token:
+                        _cloud_stats["twocaptcha_ok"] += 1
+                        return 200, {"token": token, "elapsed_ms": 0,
+                                     "status": "success", "attempts": 1,
+                                     "widget_type": body.get("widget_type","managed"),
+                                     "proxy_used": None, "error": None}
+                if d.get("errorId"):
+                    _cloud_stats["twocaptcha_fail"] += 1
+                    return 0, {"error": f"2captcha: {d.get('errorDescription','?')}",
+                               "_kind": "other"}
+            _cloud_stats["twocaptcha_fail"] += 1
+            return 0, {"error": "2captcha: timeout", "_kind": "timeout"}
+        except Exception as e:
+            _cloud_stats["twocaptcha_fail"] += 1
+            return 0, {"error": f"2captcha: {e!r}", "_kind": "other"}
+
+async def solve_via_cloud(body: dict) -> tuple[int, dict]:
+    """Try cloud solvers in order: CapSolver first (faster), then 2Captcha."""
+    if CAPSOLVER_KEY:
+        s, d = await solve_capsolver(body)
+        if s == 200: return s, d
+    if TWOCAPTCHA_KEY:
+        s, d = await solve_2captcha(body)
+        if s == 200: return s, d
+    return 0, {"error": "all cloud solvers failed", "_kind": "other"}
+
+def has_cloud_fallback() -> bool:
+    return bool(CAPSOLVER_KEY or TWOCAPTCHA_KEY)
+
 # ---------------------------------------------------------------- helpers
 def cache_key(body: dict) -> str:
     fields = ("url","sitekey","widget_type","action","cdata",
@@ -689,6 +820,23 @@ async def _do_solve_internal(body: dict, api_key: Optional[str] = None,
             continue
         # for other errors (400, 429), return immediately
         return result
+
+    # CLOUD FALLBACK: if all local widget types failed and cloud keys are set,
+    # try CapSolver/2Captcha — they have unlimited browser farm capacity
+    if has_cloud_fallback() and last_error is not None:
+        log.info("cloud fallback: local solvers exhausted, trying cloud API")
+        status, data = await solve_via_cloud(body)
+        if status == 200 and data.get("status") == "success":
+            if not body.get("proxy") and not skip_cache:
+                actual_key = cache_key(body)
+                cache_put(actual_key, data.get("token",""), data)
+            out = dict(data)
+            out["_cache"] = "miss"
+            out["_node"] = "cloud"
+            out["_attempts"] = 1
+            _update_prom_gauges()
+            return JSONResponse(out)
+
     return last_error or JSONResponse({"error": "all widget types failed"},
                                       status_code=502)
 
@@ -1184,6 +1332,16 @@ async def p_stats() -> JSONResponse:
                        "in_flight_now": len(_inflight)},
         "rate_limiting": {"rate_per_min": RATE_LIMIT,
                           "rejected": stats_global.get("rate_limited", 0)},
+        "cloud": {
+            "enabled": has_cloud_fallback(),
+            "capsolver": {"key_set": bool(CAPSOLVER_KEY),
+                          "ok": _cloud_stats["capsolver_ok"],
+                          "fail": _cloud_stats["capsolver_fail"]},
+            "twocaptcha": {"key_set": bool(TWOCAPTCHA_KEY),
+                           "ok": _cloud_stats["twocaptcha_ok"],
+                           "fail": _cloud_stats["twocaptcha_fail"]},
+            "max_concurrency": CLOUD_MAX_CONCURRENCY,
+        },
         "nodes": nodes,
         "aggregate_upstream": {"ok": total_ok, "fail": total_fail},
         "config": {"nodes": len(pool.nodes),
