@@ -82,6 +82,7 @@ CACHE_DIR         = os.getenv("CACHE_DIR", "/tmp/lucid_proxy_cache")
 CACHE_SIZE_LIMIT  = int(os.getenv("CACHE_SIZE_LIMIT", str(200 * 1024 * 1024)))  # 200MB max
 EVICT_INTERVAL    = int(os.getenv("EVICT_INTERVAL", "60"))  # seconds between expired-entry cleanup
 DISK_WARN_PCT     = int(os.getenv("DISK_WARN_PCT", "80"))  # warn if disk usage exceeds this %
+SELF_PING_INTERVAL = int(os.getenv("SELF_PING_INTERVAL", "10"))  # self-ping every N seconds
 GRACEFUL_TIMEOUT  = float(os.getenv("GRACEFUL_TIMEOUT", "30"))
 METRICS_ENABLED   = os.getenv("METRICS_ENABLED", "1") == "1"
 EWMA_ALPHA        = 0.3  # smoothing for response-time EWMA
@@ -737,6 +738,71 @@ async def _do_solve_one_widget(body: dict, api_key=None, key=None,
         _update_prom_gauges()
 
 # ---------------------------------------------------------------- background loops
+# Self-ping state: the proxy pings itself AND the upstream periodically
+_self_ping = {
+    "self":      {"last_ts": 0, "latency_ms": 0, "ok": False, "error": None},
+    "upstream":  {"last_ts": 0, "latency_ms": 0, "ok": False, "browser_alive": None, "error": None},
+}
+
+async def self_ping_loop():
+    """Background loop: every SELF_PING_INTERVAL seconds, ping:
+    1. The proxy itself (http://127.0.0.1:PORT/health) — verifies the HTTP server is accepting connections
+    2. The upstream solver (first node /health) — verifies the solver is alive
+    Results are stored in _self_ping and exposed via /health."""
+    assert client is not None
+    await asyncio.sleep(3)  # let startup settle
+    while True:
+        # 1. Self-ping (proxy pinging its own /health endpoint)
+        try:
+            t0 = time.perf_counter()
+            r = await client.get(f"http://127.0.0.1:{PORT}/health", timeout=5)
+            dt = (time.perf_counter() - t0) * 1000
+            _self_ping["self"] = {"last_ts": time.time(), "latency_ms": round(dt),
+                                  "ok": r.status_code == 200, "error": None}
+        except Exception as e:
+            _self_ping["self"] = {"last_ts": time.time(), "latency_ms": 0,
+                                  "ok": False, "error": str(e)[:80]}
+
+        # 2. Upstream ping (ping the first healthy node's /health)
+        if pool and pool.nodes:
+            node = pool.nodes[0]
+            try:
+                t0 = time.perf_counter()
+                h = await node_health(node)
+                dt = (time.perf_counter() - t0) * 1000
+                if h and h.get("status") == "ok":
+                    _self_ping["upstream"] = {
+                        "last_ts": time.time(), "latency_ms": round(dt),
+                        "ok": True, "browser_alive": h.get("browser_alive"),
+                        "error": None,
+                    }
+                elif h:
+                    # has a response but not status:ok
+                    err = h.get("_error") or f"http {h.get('_http', '?')}"
+                    _self_ping["upstream"] = {
+                        "last_ts": time.time(), "latency_ms": round(dt),
+                        "ok": False, "browser_alive": h.get("browser_alive"),
+                        "error": err,
+                    }
+                else:
+                    _self_ping["upstream"] = {
+                        "last_ts": time.time(), "latency_ms": round(dt),
+                        "ok": False, "browser_alive": None,
+                        "error": "no response",
+                    }
+            except Exception as e:
+                _self_ping["upstream"] = {"last_ts": time.time(), "latency_ms": 0,
+                                          "ok": False, "browser_alive": None,
+                                          "error": str(e)[:80]}
+
+        # log status changes
+        if not _self_ping["self"]["ok"]:
+            log.warning("self-ping FAILED: %s", _self_ping["self"].get("error"))
+        if not _self_ping["upstream"]["ok"]:
+            log.warning("upstream-ping FAILED: %s", _self_ping["upstream"].get("error"))
+
+        await asyncio.sleep(SELF_PING_INTERVAL)
+
 async def per_node_health_loop(node: Upstream) -> None:
     assert client is not None
     await asyncio.sleep(2)
@@ -799,6 +865,9 @@ async def lifespan(app: FastAPI):
     if _disk is not None:
         asyncio.create_task(_evict_expired_loop())
         log.info("disk cache eviction loop started (interval=%ds)", EVICT_INTERVAL)
+    # start self-ping loop (proxy pings itself + upstream periodically)
+    asyncio.create_task(self_ping_loop())
+    log.info("self-ping loop started (interval=%ds)", SELF_PING_INTERVAL)
     if _prom: _prom["eff_concurrency"].set(len(pool.nodes) * PER_NODE_CONCURRENCY)
     yield
     # --- graceful shutdown ---
@@ -896,9 +965,19 @@ async def p_health() -> JSONResponse:
             "ok": n.stats.ok, "fail": n.stats.fail,
             "ewma_latency_ms": round(n.stats.ewma_latency_ms, 0),
         })
+    # overall status reflects self-ping results
+    self_ok = _self_ping["self"]["ok"]
+    upstream_ok = _self_ping["upstream"]["ok"]
+    if self_ok and upstream_ok:
+        overall = "ok"
+    elif self_ok and not upstream_ok:
+        overall = "degraded"  # proxy is up but upstream is down
+    else:
+        overall = "down"
+
     return JSONResponse({
         "proxy": {
-            "status": "ok",
+            "status": overall,
             "version": "3.0.0",
             "nodes": len(pool.nodes),
             "effective_concurrency": len(pool.nodes) * PER_NODE_CONCURRENCY,
@@ -907,6 +986,22 @@ async def p_health() -> JSONResponse:
             "disk_cache": _disk is not None,
             "metrics": _prom is not None,
             "shutting_down": pool._shutting_down,
+        },
+        "self_ping": {
+            "interval_s": SELF_PING_INTERVAL,
+            "self": {
+                "ok": _self_ping["self"]["ok"],
+                "latency_ms": _self_ping["self"]["latency_ms"],
+                "last_ts": round(_self_ping["self"]["last_ts"], 1) if _self_ping["self"]["last_ts"] else None,
+                "error": _self_ping["self"]["error"],
+            },
+            "upstream": {
+                "ok": _self_ping["upstream"]["ok"],
+                "latency_ms": _self_ping["upstream"]["latency_ms"],
+                "browser_alive": _self_ping["upstream"]["browser_alive"],
+                "last_ts": round(_self_ping["upstream"]["last_ts"], 1) if _self_ping["upstream"]["last_ts"] else None,
+                "error": _self_ping["upstream"]["error"],
+            },
         },
         "disk": {
             **_filesystem_usage("/"),
