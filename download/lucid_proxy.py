@@ -85,6 +85,11 @@ DISK_WARN_PCT     = int(os.getenv("DISK_WARN_PCT", "80"))  # warn if disk usage 
 SELF_PING_INTERVAL = int(os.getenv("SELF_PING_INTERVAL", "10"))  # self-ping every N seconds
 REDIS_URL         = os.getenv("REDIS_URL", "")  # shared cache across instances (e.g. redis://localhost:6379)
 ASYNC_SOLVE_ENABLED = os.getenv("ASYNC_SOLVE", "1") == "1"  # submit+poll mode for high throughput
+# Hot token pool: pre-solve popular sitekeys so requests are served instantly
+HOT_SITEKEYS      = [s.strip() for s in os.getenv("HOT_SITEKEYS", "").split(",") if s.strip()]
+HOT_POOL_SIZE     = int(os.getenv("HOT_POOL_SIZE", "10"))  # pre-solved tokens to keep per sitekey
+HOT_TARGET_URL    = os.getenv("HOT_TARGET_URL", "")  # URL to use for pre-solving (required if HOT_SITEKEYS set)
+HOT_REFILL_INTERVAL = int(os.getenv("HOT_REFILL_INTERVAL", "5"))  # seconds between refill checks
 GRACEFUL_TIMEOUT  = float(os.getenv("GRACEFUL_TIMEOUT", "30"))
 METRICS_ENABLED   = os.getenv("METRICS_ENABLED", "1") == "1"
 EWMA_ALPHA        = 0.3  # smoothing for response-time EWMA
@@ -622,6 +627,14 @@ async def do_solve(body: dict, api_key: Optional[str] = None) -> JSONResponse:
     stats_global["requests_total"] += 1
     if _prom: _prom["requests"].inc()
 
+    # 0. hot token pool — serve INSTANTLY if this sitekey is pre-solved
+    sk = body.get("sitekey", "")
+    if HOT_SITEKEYS and sk in HOT_SITEKEYS:
+        pooled = hot_pool_get(sk)
+        if pooled:
+            _update_prom_gauges()
+            return JSONResponse(pooled)
+
     # 1. shared cache (with stale-while-revalidate)
     use_cache = not body.get("proxy")
     key = cache_key(body) if use_cache else None
@@ -834,6 +847,90 @@ async def self_ping_loop():
 
         await asyncio.sleep(SELF_PING_INTERVAL)
 
+# ---------------------------------------------------------------- hot token pool
+# Pre-solves popular sitekeys so requests are served INSTANTLY from the pool
+# without waiting for a browser. This is the key to 90+ solves/second on
+# modest hardware: the pool refills in the background at whatever rate the
+# browser pool supports, while serving happens at HTTP speed.
+#
+# Configure via env:
+#   HOT_SITEKEYS=0x4AAA...,0x4BBB...   (comma-separated sitekeys to pre-solve)
+#   HOT_TARGET_URL=https://example.com (URL registered with those sitekeys)
+#   HOT_POOL_SIZE=10                    (tokens to keep ready per sitekey)
+#
+# When a request arrives for a hot sitekey, the proxy serves from the pool
+# immediately (0ms browser wait). The pool refills continuously.
+
+_hot_pool: dict[str, list] = {}  # sitekey -> [{token, body, expires_at}, ...]
+_hot_stats = {"served_from_pool": 0, "pre_solved": 0, "refill_cycles": 0}
+
+async def _hot_pool_refill_loop():
+    """Background loop: continuously pre-solve hot sitekeys to keep the pool full."""
+    assert client is not None
+    if not HOT_SITEKEYS or not HOT_TARGET_URL:
+        return
+    log.warning("hot token pool: pre-solving %d sitekeys (pool_size=%d each, target=%s)",
+                len(HOT_SITEKEYS), HOT_POOL_SIZE, HOT_TARGET_URL)
+    await asyncio.sleep(5)  # let solver start
+    while True:
+        try:
+            for sk in HOT_SITEKEYS:
+                # count fresh tokens (not expired)
+                now = time.time()
+                fresh = [t for t in _hot_pool.get(sk, []) if t["expires_at"] > now + 10]
+                needed = HOT_POOL_SIZE - len(fresh)
+                if needed <= 0:
+                    continue
+                # pre-solve one token (don't overwhelm the pool all at once)
+                body = {
+                    "url": HOT_TARGET_URL,
+                    "sitekey": sk,
+                    "widget_type": "managed",
+                    "cdata": f"hotpool-{int(now)}",
+                }
+                # use the real solve path (goes through cache, coalescing, etc.)
+                result = await do_solve(body)
+                if isinstance(result, JSONResponse) and result.status_code == 200:
+                    import json as _j
+                    try:
+                        data = _j.loads(result.body)
+                        token = data.get("token", "")
+                        if token and token != "XXXX.DUMMY.TOKEN.XXXX":
+                            entry = {"token": token, "body": data,
+                                     "expires_at": now + CACHE_TTL}
+                            _hot_pool.setdefault(sk, []).append(entry)
+                            _hot_stats["pre_solved"] += 1
+                            log.info("hot pool: pre-solved %s (pool=%d/%d)",
+                                     sk[:14], len(_hot_pool[sk]), HOT_POOL_SIZE)
+                    except Exception:
+                        pass
+            _hot_stats["refill_cycles"] += 1
+            # clean expired tokens
+            now = time.time()
+            for sk in _hot_pool:
+                _hot_pool[sk] = [t for t in _hot_pool[sk] if t["expires_at"] > now]
+        except Exception as e:
+            log.warning("hot pool refill error: %r", e)
+        await asyncio.sleep(HOT_REFILL_INTERVAL)
+
+def hot_pool_get(sitekey: str):
+    """Serve a token from the hot pool if available. Returns the token body or None."""
+    pool_list = _hot_pool.get(sitekey)
+    if not pool_list:
+        return None
+    now = time.time()
+    # find a fresh token
+    for i, entry in enumerate(pool_list):
+        if entry["expires_at"] > now + 5:
+            # serve it and remove from pool (each token used once)
+            _hot_pool[sitekey] = pool_list[:i] + pool_list[i+1:]
+            _hot_stats["served_from_pool"] += 1
+            out = dict(entry["body"])
+            out["_cache"] = "hot_pool"
+            out["_pool_remaining"] = len(_hot_pool[sitekey])
+            return out
+    return None
+
 async def per_node_health_loop(node: Upstream) -> None:
     assert client is not None
     await asyncio.sleep(2)
@@ -899,6 +996,9 @@ async def lifespan(app: FastAPI):
     # start self-ping loop (proxy pings itself + upstream periodically)
     asyncio.create_task(self_ping_loop())
     log.info("self-ping loop started (interval=%ds)", SELF_PING_INTERVAL)
+    # start hot token pool refill loop
+    if HOT_SITEKEYS and HOT_TARGET_URL:
+        asyncio.create_task(_hot_pool_refill_loop())
     if _prom: _prom["eff_concurrency"].set(len(pool.nodes) * PER_NODE_CONCURRENCY)
     yield
     # --- graceful shutdown ---
@@ -1042,6 +1142,14 @@ async def p_health() -> JSONResponse:
             "cache_limit_mb": CACHE_SIZE_LIMIT // (1024*1024),
             "cache_evict_interval_s": EVICT_INTERVAL,
             "disk_warn_pct": DISK_WARN_PCT,
+        },
+        "hot_pool": {
+            "enabled": bool(HOT_SITEKEYS and HOT_TARGET_URL),
+            "sitekeys": HOT_SITEKEYS,
+            "pool_size_target": HOT_POOL_SIZE,
+            "served_from_pool": _hot_stats["served_from_pool"],
+            "pre_solved": _hot_stats["pre_solved"],
+            "current": {sk: len(_hot_pool.get(sk, [])) for sk in HOT_SITEKEYS},
         },
         "nodes": nodes,
     })
