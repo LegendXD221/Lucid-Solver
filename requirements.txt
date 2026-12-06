@@ -17,3 +17,4 @@ websockets==17.4
 httpx==0.28.1
 prometheus-client==0.21.1
 diskcache==5.6.3
+redis==5.2.1

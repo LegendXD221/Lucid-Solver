@@ -83,6 +83,8 @@ CACHE_SIZE_LIMIT  = int(os.getenv("CACHE_SIZE_LIMIT", str(200 * 1024 * 1024)))  
 EVICT_INTERVAL    = int(os.getenv("EVICT_INTERVAL", "60"))  # seconds between expired-entry cleanup
 DISK_WARN_PCT     = int(os.getenv("DISK_WARN_PCT", "80"))  # warn if disk usage exceeds this %
 SELF_PING_INTERVAL = int(os.getenv("SELF_PING_INTERVAL", "10"))  # self-ping every N seconds
+REDIS_URL         = os.getenv("REDIS_URL", "")  # shared cache across instances (e.g. redis://localhost:6379)
+ASYNC_SOLVE_ENABLED = os.getenv("ASYNC_SOLVE", "1") == "1"  # submit+poll mode for high throughput
 GRACEFUL_TIMEOUT  = float(os.getenv("GRACEFUL_TIMEOUT", "30"))
 METRICS_ENABLED   = os.getenv("METRICS_ENABLED", "1") == "1"
 EWMA_ALPHA        = 0.3  # smoothing for response-time EWMA
@@ -129,6 +131,21 @@ try:
 except Exception as e:
     log.warning("diskcache unavailable (%s), falling back to in-memory", e)
     _disk = None
+
+# ---------------------------------------------------------------- redis cache
+# Optional shared Redis cache — when REDIS_URL is set, tokens are shared
+# across ALL proxy instances. This dramatically increases cache hit rate
+# in a distributed deployment (multiple proxy processes / machines).
+_redis = None
+if REDIS_URL:
+    try:
+        import redis as _redis_mod
+        _redis = _redis_mod.Redis.from_url(REDIS_URL, decode_responses=True)
+        _redis.ping()
+        log.info("redis shared cache connected: %s", REDIS_URL)
+    except Exception as e:
+        log.warning("redis unavailable (%s), using local cache only", e)
+        _redis = None
 
 def _disk_usage_bytes(path: str = CACHE_DIR) -> int:
     """Get total size of cache directory on disk (including SQLite overhead)."""
@@ -464,7 +481,17 @@ def cache_key(body: dict) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()
 
 def cache_get(key: str) -> Optional[CacheEntry]:
-    # try disk first (survives restarts)
+    # 1. try Redis first (shared across all proxy instances — highest hit rate)
+    if _redis is not None:
+        try:
+            raw = _redis.get(f"tc:{key}")
+            if raw:
+                entry = json.loads(raw)
+                if entry["expires_at"] > time.time():
+                    return CacheEntry(entry["token"], entry["body"], entry["expires_at"])
+        except Exception:
+            pass
+    # 2. try disk (survives restarts)
     if _disk is not None:
         try:
             raw = _disk.get(key)
@@ -476,7 +503,7 @@ def cache_get(key: str) -> Optional[CacheEntry]:
                     _disk.delete(key)
         except Exception:
             pass
-    # fallback to in-memory
+    # 3. fallback to in-memory
     e = cache.get(key)
     if not e: return None
     if e.expires_at < time.time():
@@ -485,9 +512,13 @@ def cache_get(key: str) -> Optional[CacheEntry]:
 
 def cache_put(key: str, token: str, body: dict) -> None:
     entry = {"token": token, "body": body, "expires_at": time.time() + CACHE_TTL}
+    raw = json.dumps(entry)
     cache[key] = CacheEntry(token, body, entry["expires_at"])  # mirror in memory
+    if _redis is not None:
+        try: _redis.setex(f"tc:{key}", CACHE_TTL, raw)
+        except Exception: pass
     if _disk is not None:
-        try: _disk.set(key, json.dumps(entry), expire=CACHE_TTL)
+        try: _disk.set(key, raw, expire=CACHE_TTL)
         except Exception: pass
 
 def cache_clear_all() -> int:
@@ -1063,10 +1094,110 @@ async def p_stats() -> JSONResponse:
                    "log_json": LOG_JSON,
                    "cache_size_limit_mb": CACHE_SIZE_LIMIT // (1024*1024),
                    "evict_interval_s": EVICT_INTERVAL,
-                   "disk_warn_pct": DISK_WARN_PCT},
+                   "disk_warn_pct": DISK_WARN_PCT,
+                   "redis": _redis is not None,
+                   "redis_url": REDIS_URL or None,
+                   "async_solve": ASYNC_SOLVE_ENABLED},
         "disk": {**_filesystem_usage("/"),
                  "cache_mb": round(_disk_usage_bytes() / (1024*1024), 1)},
     })
+
+# ---------------------------------------------------------------- batch solve
+@app.post("/solve/batch")
+async def p_solve_batch(request: Request) -> JSONResponse:
+    """Solve multiple challenges in parallel. Body: {"tasks": [{...}, ...]}
+    Returns results in the same order. Cache hits + coalescing make this
+    very fast for repeated challenges — the key to 90+ solves/second."""
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid json"}, status_code=400)
+    tasks = body.get("tasks", [])
+    if not tasks or not isinstance(tasks, list):
+        return JSONResponse({"error": "missing 'tasks' array"}, status_code=400)
+    if len(tasks) > 500:
+        return JSONResponse({"error": "too many tasks (max 500)"}, status_code=400)
+    api_key = await check_proxy_auth(request)
+    # fire all solves in parallel
+    async def one(t):
+        t.setdefault("widget_type", "managed")
+        ckey = cache_key(t) if not t.get("proxy") else None
+        return await coalesce_or_solve(ckey, do_solve, t, api_key=api_key)
+    results_raw = await asyncio.gather(*[one(t) for t in tasks], return_exceptions=True)
+    out = []
+    for r in results_raw:
+        if isinstance(r, JSONResponse):
+            try:
+                import json as _j
+                d = _j.loads(r.body)
+                d["_http"] = r.status_code
+                out.append(d)
+            except Exception:
+                out.append({"error": "internal", "_http": r.status_code})
+        elif isinstance(r, Exception):
+            out.append({"error": str(r)[:80], "_http": 500})
+        else:
+            out.append({"error": "unknown", "_http": 500})
+    ok = sum(1 for r in out if r.get("status") == "success")
+    return JSONResponse({"results": out, "total": len(out), "ok": ok})
+
+# ---------------------------------------------------------------- async solve (submit + poll)
+_async_tasks: dict[str, dict] = {}  # task_id -> {status, result, error, created_at}
+
+@app.post("/solve/async")
+async def p_solve_async(request: Request) -> JSONResponse:
+    """Submit a solve and get a task ID immediately. Poll /solve/result?id=...
+    This decouples submit from completion — enables 90+ req/s submit rate
+    even when the browser pool is saturated."""
+    if not ASYNC_SOLVE_ENABLED:
+        return JSONResponse({"error": "async solve disabled"}, status_code=400)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid json"}, status_code=400)
+    for f in ("url", "sitekey"):
+        if not body.get(f):
+            return JSONResponse({"error": f"missing field: {f}"}, status_code=400)
+    body.setdefault("widget_type", "managed")
+    api_key = await check_proxy_auth(request)
+    task_id = _uuid.uuid4().hex[:16]
+    _async_tasks[task_id] = {"status": "processing", "result": None,
+                             "error": None, "created_at": time.time()}
+
+    async def _run():
+        try:
+            ckey = cache_key(body) if not body.get("proxy") else None
+            result = await coalesce_or_solve(ckey, do_solve, body, api_key=api_key)
+            if isinstance(result, JSONResponse):
+                import json as _j
+                _async_tasks[task_id]["result"] = _j.loads(result.body)
+                _async_tasks[task_id]["status"] = "ready"
+            else:
+                _async_tasks[task_id]["error"] = "internal"
+                _async_tasks[task_id]["status"] = "failed"
+        except Exception as e:
+            _async_tasks[task_id]["error"] = str(e)[:120]
+            _async_tasks[task_id]["status"] = "failed"
+        finally:
+            _async_tasks[task_id]["completed_at"] = time.time()
+            # cleanup old tasks after 5 minutes
+            asyncio.create_task(_cleanup_async_task(task_id, 300))
+
+    asyncio.create_task(_run())
+    return JSONResponse({"task_id": task_id, "status": "processing",
+                         "poll_url": f"/solve/result?id={task_id}"})
+
+@app.get("/solve/result")
+async def p_solve_result(id: str) -> JSONResponse:
+    """Poll for an async solve result. Returns {status: processing|ready|failed, ...}"""
+    task = _async_tasks.get(id)
+    if not task:
+        return JSONResponse({"error": "task not found"}, status_code=404)
+    return JSONResponse(task)
+
+async def _cleanup_async_task(task_id: str, delay: float):
+    await asyncio.sleep(delay)
+    _async_tasks.pop(task_id, None)
 
 @app.post("/drain")
 async def p_drain() -> JSONResponse:
