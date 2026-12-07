@@ -332,13 +332,6 @@ LAUNCH_ARGS: List[str] = [
 
     # Blink settings — realistic hover/pointer types
     "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4",
-
-    # Memory optimization for high-throughput / low-RAM VPS
-    "--js-flags=--max-old-space-size=64",  # limit JS heap to 64MB per context
-    "--disable-software-rasterizer",
-    "--no-zygote",  # skip zygote pre-fork (saves ~20MB)
-    "--disable-backing-store-limit",
-    "--disable-low-res-2x-canvas-images",
 ]
 
 
