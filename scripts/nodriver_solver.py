@@ -95,69 +95,58 @@ async def _solve_with_nodriver(url: str, sitekey: str,
 
     try:
         browser = await _ensure_browser()
-        # Create a new tab (context) for this solve
+        # Navigate to the target URL — the site already has the Turnstile widget
         tab = await browser.get(url=url if url.endswith("/") else url + "/")
 
-        # Inject Turnstile widget via JavaScript
-        # Build the config
-        config = {
-            "sitekey": sitekey,
-            "theme": "auto",
-            "size": "normal",
-        }
-        if action: config["action"] = action
-        if cdata: config["cdata"] = cdata
-        if widget_type == "invisible":
-            config["appearance"] = "execute"
-            config["execution"] = "execute"
-        else:
-            config["appearance"] = "always"
-            config["execution"] = "render"
+        # Wait for the page to load
+        await asyncio.sleep(2)
 
-        # Inject the Turnstile script and render the widget
-        inject_js = f"""
-        (function() {{
-            // Clear the page
-            document.head.innerHTML = '';
-            document.body.innerHTML = '<div id="cf-turnstile"></div>';
-            // Load Turnstile
-            var s = document.createElement('script');
-            s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js';
-            s.async = true;
-            s.onload = function() {{
-                window._turnstile_token = null;
-                turnstile.render('#cf-turnstile', {{
-                    sitekey: '{sitekey}',
-                    {'action: "' + action + '",' if action else ''}
-                    {'cdata: "' + cdata + '",' if cdata else ''}
-                    theme: 'auto',
-                    size: 'normal',
-                    callback: function(token) {{
-                        window._turnstile_token = token;
-                    }},
-                    'error-callback': function(err) {{
-                        window._turnstile_error = err;
-                    }},
-                }});
-            }};
-            document.head.appendChild(s);
-        }})();
-        """
+        # Get user agent NOW (before any potential session loss)
+        try:
+            ua_result = await tab.evaluate("navigator.userAgent", await_promise=False)
+            ua = str(ua_result.value).strip('"') if ua_result and ua_result.value else ""
+        except Exception:
+            ua = ""
 
-        await tab.evaluate(inject_js, await_promise=False)
-
-        # Wait for the token (poll the callback variable)
+        # Poll for the Turnstile token from the page
+        # The widget auto-solves for managed type; we just wait for the token
         token = None
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            result = await tab.evaluate("window._turnstile_token", await_promise=False)
-            if result and result.value and result.value != "null":
-                token = str(result.value).strip('"')
-                break
-            # Check for errors
-            err = await tab.evaluate("window._turnstile_error", await_promise=False)
-            if err and err.value and err.value != "null":
-                break
+            try:
+                # Try multiple ways to extract the token
+                result = await tab.evaluate("""
+                    (() => {
+                        // Method 1: hidden input
+                        const input = document.querySelector('input[name="cf-turnstile-response"]');
+                        if (input && input.value) return input.value;
+                        // Method 2: turnstile.getResponse()
+                        if (window.turnstile) {
+                            try { const t = window.turnstile.getResponse(); if (t) return t; } catch(e) {}
+                        }
+                        // Method 3: data attribute
+                        const widget = document.querySelector('[data-sitekey]');
+                        if (widget) {
+                            const resp = widget.getAttribute('data-response');
+                            if (resp) return resp;
+                        }
+                        return null;
+                    })()
+                """, await_promise=False)
+                if result and result.value and str(result.value) != "null":
+                    token = str(result.value).strip('"')
+                    break
+            except Exception as e:
+                # Session might be lost — try to reconnect
+                if "Session" in str(e) or "not found" in str(e):
+                    log.warning("tab session lost, reconnecting: %s", str(e)[:80])
+                    try:
+                        tab = await browser.get(url=url if url.endswith("/") else url + "/")
+                        await asyncio.sleep(2)
+                    except Exception:
+                        break
+                else:
+                    log.debug("poll error: %s", str(e)[:60])
             await asyncio.sleep(0.5)
 
         elapsed = int((time.monotonic() - t0) * 1000)
@@ -165,10 +154,6 @@ async def _solve_with_nodriver(url: str, sitekey: str,
         # Close the tab
         try: await tab.close()
         except: pass
-
-        # Get user agent
-        ua_result = await tab.evaluate("navigator.userAgent", await_promise=False)
-        ua = str(ua_result.value).strip('"') if ua_result else ""
 
         if token:
             return {
