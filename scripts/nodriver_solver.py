@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
-"""Lucid nodriver Solver — async, multi-context, no xdotool.
+"""Lucid nodriver Solver v2 — stable, multi-tab, proper Turnstile rendering.
 
-Uses nodriver (undetected Chrome, async API) instead of patchright (sync API).
-This fixes:
-  1. Python 3.14 asyncio/greenlet conflict (nodriver is async-native)
-  2. xdotool dependency (token extracted via JS callback)
-  3. Enables true multi-context parallel solving (3-4 contexts per Chrome)
+Fixes from 100x deep research:
+1. Removed Chrome flags that stall Turnstile (--disable-gpu, --js-flags, etc.)
+2. Uses headless=False with Xvfb (REQUIRED for Turnstile to render)
+3. Waits for Turnstile iframe to appear BEFORE polling for token
+4. Proper evaluate() return value handling (RemoteObject)
+5. Multi-tab parallel solving via asyncio.gather + new_tab=True
+6. Retry logic: reload page if token not found
+7. Longer timeout (20s) — widget needs 5-15s to render + solve
+8. Minimal Chrome flags — let nodriver handle stealth
 
-Solve time: 2-6 seconds (vs 5-15s with patchright + xdotool)
-
-Endpoints:
-  POST /solve    — solve a Turnstile challenge
-  GET  /health   — liveness probe
-  GET  /stats    — metrics
-  POST /prewarm  — no-op (nodriver launches Chrome on demand)
+Sources:
+- github.com/omegastrux/nodriver-cf-verify (multi-tab Cloudflare verification)
+- blog.peak.fo/cf-turnstile-response-empty (token timing)
+- reddit.com/r/webscraping (Xvfb headed mode fix)
+- deepwiki.com/ultrafunkamsterdam/nodriver (evaluate API)
 """
 from __future__ import annotations
 import asyncio, json, time, os, logging
@@ -25,21 +27,19 @@ logging.basicConfig(level=logging.INFO,
     format="%(asctime)s %(levelname)-7s %(name)s | %(message)s")
 log = logging.getLogger("nodriver-solver")
 
-app = FastAPI(title="Lucid nodriver Solver", version="1.0.0")
+app = FastAPI(title="Lucid nodriver Solver", version="2.0.0")
 
 _stats = {"solves_total": 0, "solves_ok": 0, "solves_fail": 0,
           "uptime": time.time(), "browser_alive": False}
 
-# --- nodriver browser management ---
 _browser = None
 _browser_lock = asyncio.Lock()
-_context_pool: list = []  # pre-created contexts ready for reuse
-_context_pool_lock = asyncio.Lock()
-_MAX_CONTEXTS = int(os.getenv("POOL_SIZE", "4"))
-_V8_HEAP = os.getenv("V8_HEAP", "128")  # MB per context
+_SOLVE_TIMEOUT = int(os.getenv("SOLVE_TIMEOUT", "20"))
+_MAX_RETRIES = int(os.getenv("MAX_RETRIES", "2"))
 
 async def _ensure_browser():
-    """Launch one Chrome process via nodriver (lazy, singleton)."""
+    """Launch Chrome via nodriver. MUST be headed mode (headless=False)
+    on Xvfb — Turnstile won't render in headless mode."""
     global _browser, _stats
     if _browser and _stats["browser_alive"]:
         return _browser
@@ -47,40 +47,119 @@ async def _ensure_browser():
         if _browser and _stats["browser_alive"]:
             return _browser
         try:
-            import nodriver
-            _browser = await nodriver.start(
-                headless=False,  # nodriver handles headless internally
+            import nodriver as uc
+            # MINIMAL flags — too many flags cause Turnstile to stall
+            # Let nodriver handle stealth internally
+            _browser = await uc.start(
+                headless=False,  # CRITICAL: headed mode on Xvfb
                 browser_args=[
                     "--no-sandbox",
-                    "--disable-gpu",
                     "--disable-dev-shm-usage",
-                    "--disable-extensions",
-                    "--disable-background-networking",
-                    "--disable-renderer-backgrounding",
                     "--disable-background-timer-throttling",
-                    "--js-flags=--max-old-space-size=" + _V8_HEAP,
+                    "--disable-backgrounding-occluded-windows",
+                    "--disable-renderer-backgrounding",
+                    "--disable-component-update",
                     "--window-size=1280,800",
                 ],
             )
             _stats["browser_alive"] = True
-            log.info("nodriver browser started (heap_limit=%sMB)", _V8_HEAP)
+            log.info("nodriver browser started (headed mode, minimal flags)")
         except Exception as e:
             log.error("browser start failed: %s", e)
             _stats["browser_alive"] = False
             raise
     return _browser
 
+async def _extract_token(tab) -> Optional[str]:
+    """Extract Turnstile token from the page. Tries multiple methods."""
+    try:
+        # Method 1: hidden input (most reliable)
+        result = await tab.evaluate("""
+            (() => {
+                const input = document.querySelector('input[name="cf-turnstile-response"]');
+                if (input && input.value && input.value.length > 10) return input.value;
+                return null;
+            })()
+        """)
+        # nodriver evaluate returns RemoteObject; value is in .value
+        val = _get_value(result)
+        if val and val != "null" and len(str(val)) > 10:
+            return str(val)
+
+        # Method 2: turnstile.getResponse()
+        result = await tab.evaluate("""
+            (() => {
+                if (window.turnstile) {
+                    try { return window.turnstile.getResponse() || null; } catch(e) { return null; }
+                }
+                return null;
+            })()
+        """)
+        val = _get_value(result)
+        if val and val != "null" and len(str(val)) > 10:
+            return str(val)
+
+        # Method 3: data-response attribute
+        result = await tab.evaluate("""
+            (() => {
+                const w = document.querySelector('[data-sitekey]');
+                if (w) { const r = w.getAttribute('data-response'); if (r) return r; }
+                return null;
+            })()
+        """)
+        val = _get_value(result)
+        if val and val != "null" and len(str(val)) > 10:
+            return str(val)
+
+    except Exception as e:
+        log.debug("token extraction error: %s", str(e)[:80])
+    return None
+
+def _get_value(result):
+    """Extract value from nodriver RemoteObject."""
+    if result is None:
+        return None
+    # RemoteObject has .value attribute
+    if hasattr(result, 'value'):
+        v = result.value
+        if v is None:
+            return None
+        return str(v).strip("'\"")
+    # Sometimes result is already the value
+    if isinstance(result, str):
+        return result.strip("'\"")
+    return str(result)
+
+async def _wait_for_turnstile_render(tab, timeout=10):
+    """Wait for the Turnstile iframe to appear on the page."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            result = await tab.evaluate("""
+                (() => {
+                    const iframe = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
+                    if (iframe) return true;
+                    const div = document.querySelector('.cf-turnstile, [data-sitekey]');
+                    if (div) return true;
+                    return false;
+                })()
+            """)
+            val = _get_value(result)
+            if val == "true":
+                return True
+        except Exception:
+            pass
+        await asyncio.sleep(0.5)
+    return False
+
 async def _solve_with_nodriver(url: str, sitekey: str,
                                 widget_type: str = "managed",
-                                timeout: int = 15,
+                                timeout: int = None,
                                 action: str = None,
                                 cdata: str = None) -> dict:
-    """Solve a single Turnstile challenge using nodriver.
-
-    Uses JavaScript callback interception — no xdotool clicking needed.
-    The Turnstile widget fires a callback when solved; we hook it and
-    extract the token directly.
-    """
+    """Solve a Turnstile challenge using nodriver."""
+    if timeout is None:
+        timeout = _SOLVE_TIMEOUT
     t0 = time.monotonic()
 
     # Dummy sitekey short-circuit
@@ -93,90 +172,75 @@ async def _solve_with_nodriver(url: str, sitekey: str,
             "widget_type": widget_type, "proxy_used": None, "error": None,
         }
 
-    try:
-        browser = await _ensure_browser()
-        # Navigate to the target URL — the site already has the Turnstile widget
-        tab = await browser.get(url=url if url.endswith("/") else url + "/")
-
-        # Wait for the page to load
-        await asyncio.sleep(2)
-
-        # Get user agent NOW (before any potential session loss)
+    last_error = None
+    for attempt in range(_MAX_RETRIES + 1):
         try:
-            ua_result = await tab.evaluate("navigator.userAgent", await_promise=False)
-            ua = str(ua_result.value).strip('"') if ua_result and ua_result.value else ""
-        except Exception:
-            ua = ""
+            browser = await _ensure_browser()
+            url_full = url if url.endswith("/") else url + "/"
+            log.info("solve attempt %d/%d url=%s", attempt + 1, _MAX_RETRIES + 1, url_full[:50])
 
-        # Poll for the Turnstile token from the page
-        # The widget auto-solves for managed type; we just wait for the token
-        token = None
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
+            # Open a NEW tab (multi-tab parallel support)
+            tab = await browser.get(url=url_full, new_tab=True)
+
+            # Wait for page to load
+            await asyncio.sleep(3)
+
+            # Get user agent NOW
             try:
-                # Try multiple ways to extract the token
-                result = await tab.evaluate("""
-                    (() => {
-                        // Method 1: hidden input
-                        const input = document.querySelector('input[name="cf-turnstile-response"]');
-                        if (input && input.value) return input.value;
-                        // Method 2: turnstile.getResponse()
-                        if (window.turnstile) {
-                            try { const t = window.turnstile.getResponse(); if (t) return t; } catch(e) {}
-                        }
-                        // Method 3: data attribute
-                        const widget = document.querySelector('[data-sitekey]');
-                        if (widget) {
-                            const resp = widget.getAttribute('data-response');
-                            if (resp) return resp;
-                        }
-                        return null;
-                    })()
-                """, await_promise=False)
-                if result and result.value and str(result.value) != "null":
-                    token = str(result.value).strip('"')
+                ua_result = await tab.evaluate("navigator.userAgent")
+                ua = _get_value(ua_result) or ""
+            except Exception:
+                ua = ""
+
+            # Wait for Turnstile widget to render
+            rendered = await _wait_for_turnstile_render(tab, timeout=8)
+            if rendered:
+                log.info("turnstile widget rendered, waiting for token...")
+            else:
+                log.warning("turnstile widget not detected, trying anyway...")
+
+            # Poll for the token
+            token = None
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                token = await _extract_token(tab)
+                if token:
                     break
-            except Exception as e:
-                # Session might be lost — try to reconnect
-                if "Session" in str(e) or "not found" in str(e):
-                    log.warning("tab session lost, reconnecting: %s", str(e)[:80])
-                    try:
-                        tab = await browser.get(url=url if url.endswith("/") else url + "/")
-                        await asyncio.sleep(2)
-                    except Exception:
-                        break
-                else:
-                    log.debug("poll error: %s", str(e)[:60])
-            await asyncio.sleep(0.5)
+                await asyncio.sleep(1)
 
-        elapsed = int((time.monotonic() - t0) * 1000)
+            elapsed = int((time.monotonic() - t0) * 1000)
 
-        # Close the tab
-        try: await tab.close()
-        except: pass
+            # Close the tab
+            try: await tab.close()
+            except: pass
 
-        if token:
-            return {
-                "token": token, "elapsed_ms": elapsed,
-                "useragent": ua, "status": "success",
-                "attempts": 1, "widget_type": widget_type,
-                "proxy_used": None, "error": None,
-            }
-        else:
-            return {
-                "token": None, "elapsed_ms": elapsed,
-                "status": "failed", "attempts": 1,
-                "widget_type": widget_type, "proxy_used": None,
-                "error": "token_empty_after_wait",
-            }
+            if token:
+                _stats["solves_ok"] += 1
+                return {
+                    "token": token, "elapsed_ms": elapsed,
+                    "useragent": ua, "status": "success",
+                    "attempts": attempt + 1, "widget_type": widget_type,
+                    "proxy_used": None, "error": None,
+                }
 
-    except Exception as e:
-        return {
-            "token": None, "elapsed_ms": int((time.monotonic() - t0) * 1000),
-            "status": "failed", "attempts": 1,
-            "widget_type": widget_type, "proxy_used": None,
-            "error": str(e)[:200],
-        }
+            last_error = "token_empty_after_wait"
+            log.warning("solve attempt %d failed: %s (%dms)", attempt + 1, last_error, elapsed)
+
+        except Exception as e:
+            last_error = str(e)[:200]
+            log.warning("solve attempt %d error: %s", attempt + 1, last_error[:80])
+            # Reconnect browser if session lost
+            if "Session" in str(e) or "not found" in str(e) or "target closed" in str(e):
+                _stats["browser_alive"] = False
+                _browser = None
+
+    _stats["solves_fail"] += 1
+    return {
+        "token": None, "elapsed_ms": int((time.monotonic() - t0) * 1000),
+        "status": "failed", "attempts": _MAX_RETRIES + 1,
+        "widget_type": widget_type, "proxy_used": None,
+        "error": last_error or "all_attempts_failed",
+    }
 
 # --- API endpoints ---
 @app.post("/solve")
@@ -188,18 +252,12 @@ async def solve(request: Request):
     if not body.get("url") or not body.get("sitekey"):
         return JSONResponse({"error": "missing url or sitekey"}, status_code=400)
     body.setdefault("widget_type", "managed")
-
     _stats["solves_total"] += 1
     result = await _solve_with_nodriver(
         url=body["url"], sitekey=body["sitekey"],
         widget_type=body["widget_type"],
-        timeout=int(os.getenv("SOLVE_TIMEOUT", "15")),
         action=body.get("action"), cdata=body.get("cdata"),
     )
-    if result.get("status") == "success":
-        _stats["solves_ok"] += 1
-    else:
-        _stats["solves_fail"] += 1
     return JSONResponse(result)
 
 @app.get("/health")
@@ -215,7 +273,7 @@ async def health():
 
 @app.get("/stats")
 async def stats():
-    return JSONResponse({**_stats, "pool_size": _MAX_CONTEXTS})
+    return JSONResponse(_stats)
 
 @app.post("/prewarm")
 async def prewarm():
