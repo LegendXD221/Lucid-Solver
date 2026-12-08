@@ -49,12 +49,16 @@ async def _ensure_browser():
         try:
             import nodriver as uc
             # MINIMAL flags — too many flags cause Turnstile to stall
-            # Let nodriver handle stealth internally
+            # --single-process + --no-zygote: CRITICAL for containers with
+            # low process limits (fixes "fork: Resource temporarily unavailable")
             _browser = await uc.start(
                 headless=False,  # CRITICAL: headed mode on Xvfb
                 browser_args=[
                     "--no-sandbox",
                     "--disable-dev-shm-usage",
+                    "--single-process",          # run Chrome in ONE process (no fork)
+                    "--no-zygote",               # skip zygote fork
+                    "--renderer-process-limit=1", # limit renderer processes
                     "--disable-background-timer-throttling",
                     "--disable-backgrounding-occluded-windows",
                     "--disable-renderer-backgrounding",
