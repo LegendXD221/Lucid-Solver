@@ -176,14 +176,45 @@ async def _solve_with_nodriver(url: str, sitekey: str,
     for attempt in range(_MAX_RETRIES + 1):
         try:
             browser = await _ensure_browser()
-            url_full = url if url.endswith("/") else url + "/"
-            log.info("solve attempt %d/%d url=%s", attempt + 1, _MAX_RETRIES + 1, url_full[:50])
+            # DON'T add trailing slash to .html/.php/etc URLs — causes 404
+            url_full = url
+            if not url_full.endswith(("/", ".html", ".php", ".asp", ".jsp")):
+                url_full = url_full + "/"
+            log.info("solve attempt %d/%d url=%s", attempt + 1, _MAX_RETRIES + 1, url_full[:60])
 
             # Open a NEW tab (multi-tab parallel support)
             tab = await browser.get(url=url_full, new_tab=True)
 
             # Wait for page to load
             await asyncio.sleep(3)
+
+            # DIAGNOSTIC: log page title and check what's on the page
+            try:
+                title_result = await tab.evaluate("document.title")
+                title = _get_value(title_result) or "?"
+                log.info("page loaded: title=%s url=%s", title[:40], url_full[:60])
+
+                # Check if Turnstile script is loaded
+                script_result = await tab.evaluate("""
+                    (() => {
+                        const scripts = document.querySelectorAll('script[src*="challenges.cloudflare.com"]');
+                        return scripts.length;
+                    })()
+                """)
+                script_count = _get_value(script_result) or "0"
+                log.info("turnstile scripts found: %s", script_count)
+
+                # Check for any iframes
+                iframe_result = await tab.evaluate("""
+                    (() => {
+                        const iframes = document.querySelectorAll('iframe');
+                        return Array.from(iframes).map(f => f.src).join(', ');
+                    })()
+                """)
+                iframes = _get_value(iframe_result) or "none"
+                log.info("iframes: %s", iframes[:100])
+            except Exception as e:
+                log.warning("diagnostic error: %s", str(e)[:80])
 
             # Get user agent NOW
             try:
