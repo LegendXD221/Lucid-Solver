@@ -15,13 +15,17 @@ Key optimizations:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import random
 import re
+import shutil
 import socket
+import tempfile
 import time
 from typing import Any, Dict, Optional, Tuple
+from urllib.parse import quote
 
 from patchright.async_api import (
     Browser,
@@ -154,6 +158,34 @@ class AsyncEngine:
         self.timeout = float(os.getenv("SOLVE_TIMEOUT", "30"))
         self.max_retries = max(1, int(os.getenv("MAX_RETRIES", "1")))
         self.recycle_every = max(0, int(os.getenv("RECYCLE_EVERY", "200")))
+        self.cfsolve_bin = os.getenv("CFSOLVE_BIN", "").strip()
+        self.cfsolve_profile = os.getenv("CFSOLVE_PROFILE", "").strip()
+        paths_ok = bool(
+            self.cfsolve_bin and self.cfsolve_profile
+            and os.path.isfile(self.cfsolve_bin)
+            and os.path.isfile(self.cfsolve_profile)
+        )
+        self.cfsolve_enabled = env_bool("CFSOLVE_ENABLED", paths_ok) and paths_ok
+        self.cfsolve_fallback = env_bool("CFSOLVE_FALLBACK", True)
+        self.cfsolve_timeout = float(os.getenv("CFSOLVE_TIMEOUT", str(self.timeout)))
+        self.cfsolve_retry_s = float(os.getenv("CFSOLVE_RETRY_S", "60"))
+        self.cfsolve_concurrency = max(1, int(os.getenv("CFSOLVE_CONCURRENCY", "4")))
+        self._cfsolve_sem = asyncio.Semaphore(self.cfsolve_concurrency)
+        self._cfsolve_ok = 0
+        self._cfsolve_fail = 0
+        self._cfsolve_down_until = 0.0
+        self._cfsolve_ua = DEFAULT_UA
+        if self.cfsolve_enabled:
+            try:
+                with open(self.cfsolve_profile, "r", encoding="utf-8") as fh:
+                    prof = json.load(fh)
+                headers = (prof.get("transport") or {}).get("headers") or {}
+                for key, value in headers.items():
+                    if key.lower() == "user-agent" and isinstance(value, str):
+                        self._cfsolve_ua = value
+                        break
+            except Exception:
+                pass
         self.browser_type = (os.getenv("BROWSER_TYPE", "chrome") or "chrome").lower()
         self.browser_path = os.getenv("BROWSER_PATH") or os.getenv("CHROMIUM_PATH")
         self._pw: Optional[Playwright] = None
@@ -373,6 +405,85 @@ class AsyncEngine:
                 slot.solves = 0
                 await self._warm_slot(slot)
 
+    # ─── Request-based solver (cfsolve) ───────────────────────────────────
+    async def _solve_cfsolve(
+        self,
+        url: str,
+        sitekey: str,
+        proxy: Optional[str],
+        action: Optional[str],
+        cdata: Optional[str],
+    ) -> Optional[str]:
+        outdir = tempfile.mkdtemp(prefix="cfsolve-")
+        cmd = [
+            self.cfsolve_bin,
+            "--page", url,
+            outdir,
+            "--solve",
+            "--fingerprint", self.cfsolve_profile,
+            "--sitekey", sitekey,
+            "--blank-page",
+        ]
+        if action:
+            cmd.extend(["--action", action])
+        if cdata:
+            cmd.extend(["--cdata", cdata])
+        proxy_arg = ""
+        if proxy:
+            p = BrowserLauncher.parse_proxy(proxy)
+            server = p.get("server", "")
+            if "://" not in server:
+                raise RuntimeError("invalid proxy")
+            scheme, rest = server.split("://", 1)
+            user = p.get("username")
+            pw = p.get("password")
+            auth = ""
+            if user:
+                auth = quote(user, safe="")
+                if pw:
+                    auth += ":" + quote(pw, safe="")
+                auth += "@"
+            proxy_arg = f"{scheme}://{auth}{rest}"
+            cmd.extend(["--proxy", proxy_arg])
+        try:
+            async with self._cfsolve_sem:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                try:
+                    stdout, stderr = await asyncio.wait_for(
+                        proc.communicate(), timeout=self.cfsolve_timeout,
+                    )
+                except asyncio.TimeoutError:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    try:
+                        await proc.wait()
+                    except Exception:
+                        pass
+                    raise RuntimeError(
+                        f"cfsolve_timeout after {self.cfsolve_timeout:.1f}s"
+                    )
+            if proc.returncode != 0:
+                err = stderr.decode("utf-8", errors="replace").strip()
+                if proxy:
+                    err = err.replace(proxy, "<proxy>")
+                if proxy_arg:
+                    err = err.replace(proxy_arg, "<proxy>")
+                lines = [line for line in err.splitlines() if line.strip()]
+                detail = lines[-1] if lines else f"exit {proc.returncode}"
+                raise RuntimeError(detail[:160])
+            token = stdout.decode("utf-8", errors="replace").strip()
+            if len(token) <= _MIN_TOKEN_LEN:
+                raise RuntimeError("cfsolve_token_empty")
+            return token
+        finally:
+            shutil.rmtree(outdir, ignore_errors=True)
+
     # ─── Turnstile solve ───────────────────────────────────────────────────
     async def solve(
         self,
@@ -406,11 +517,8 @@ class AsyncEngine:
                 "attempts": 0,
                 "widget_type": widget_type,
                 "cached": True,
+                "solver": "cache",
             }
-
-        if not self._started:
-            await self.start()
-        assert self._free is not None
 
         started = time.monotonic()
         flight_key = self._cache.key(sitekey, url, widget_type, action, cdata)
@@ -481,6 +589,53 @@ class AsyncEngine:
         execution: Optional[str],
         started: float,
     ) -> Dict[str, Any]:
+        if self.cfsolve_enabled and time.monotonic() >= self._cfsolve_down_until:
+            try:
+                token = await self._solve_cfsolve(
+                    url, sitekey, proxy, action, cdata,
+                )
+            except Exception as exc:
+                self._cfsolve_fail += 1
+                self._cfsolve_down_until = time.monotonic() + self.cfsolve_retry_s
+                logger.warning("cfsolve_failed: %s", str(exc)[:160])
+                if not self.cfsolve_fallback:
+                    elapsed_ms = int((time.monotonic() - started) * 1000)
+                    return SolveResult(
+                        token=None,
+                        elapsed_ms=elapsed_ms,
+                        useragent=self._cfsolve_ua,
+                        status="failed",
+                        attempts=1,
+                        proxy_used=proxy,
+                        widget_type=widget_type,
+                        error=f"cfsolve: {str(exc)[:120]}",
+                        extra={"solver": "cfsolve"},
+                    ).to_dict()
+            else:
+                if token:
+                    self._cfsolve_ok += 1
+                    elapsed_ms = int((time.monotonic() - started) * 1000)
+                    logger.info(
+                        "cfsolve_success elapsed_ms=%d", elapsed_ms,
+                    )
+                    result = SolveResult(
+                        token=token,
+                        elapsed_ms=elapsed_ms,
+                        useragent=self._cfsolve_ua,
+                        status="success",
+                        attempts=1,
+                        proxy_used=proxy,
+                        widget_type=widget_type,
+                        extra={"solver": "cfsolve"},
+                    ).to_dict()
+                    self._cache.put(
+                        sitekey, url, widget_type, token, self._cfsolve_ua,
+                        elapsed_ms, action, cdata,
+                    )
+                    return result
+
+        if not self._started:
+            await self.start()
         assert self._free is not None
         try:
             slot = await asyncio.wait_for(self._free.get(), timeout=self.queue_timeout)
@@ -519,6 +674,7 @@ class AsyncEngine:
                         attempts=attempt,
                         proxy_used=proxy,
                         widget_type=widget_type,
+                        extra={"solver": "browser"},
                     ).to_dict()
                     self._cache.put(
                         sitekey, url, widget_type, token, ua, elapsed_ms,
@@ -1035,6 +1191,10 @@ class AsyncEngine:
             "size": self.pool_size,
             "active": self._active,
             "idle": idle,
+            "started": self._started,
             "inflight": len(self._inflight),
             "dedup_hits": self._dedup_hits,
+            "cfsolve_enabled": self.cfsolve_enabled,
+            "cfsolve_ok": self._cfsolve_ok,
+            "cfsolve_fail": self._cfsolve_fail,
         }

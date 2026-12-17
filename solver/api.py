@@ -129,6 +129,7 @@ class _Metrics:
                 "attempts": result.get("attempts"),
                 "widget_type": wt,
                 "cached": bool(result.get("cached")),
+                "solver": result.get("solver"),
                 "ts": round(time.time(), 3),
             }
 
@@ -281,6 +282,7 @@ class SolveResponse(BaseModel):
     proxy_used: Optional[str] = None
     error: Optional[str] = None
     cached: Optional[bool] = None
+    solver: Optional[str] = None
 
 
 class HealthResponse(BaseModel):
@@ -346,6 +348,7 @@ async def _lifespan(app: FastAPI):
     logger.info(
         "api_started",
         extra={
+            "cfsolve_enabled": engine.cfsolve_enabled,
             "auth_enabled": _API_KEY is not None,
             "proxy_pool_size": len(proxy_manager),
             "log_level": _LOG_LEVEL,
