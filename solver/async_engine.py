@@ -43,10 +43,10 @@ from solver.utils import env_bool
 logger = logging.getLogger("solver.engine")
 
 # ─── Timing constants ──────────────────────────────────────────────────────
-_POLL_S = 0.01                     # 10ms poll = 100Hz, catches token instantly
-_HC_POLL_S = 0.03
-_CLICK_COOLDOWN_S = 0.8            # click faster, Turnstile allows rapid re-click
-_HC_CLICK_COOLDOWN_S = 1.0
+_POLL_S = max(0.005, int(os.getenv("POLL_MS", "10")) / 1000.0)
+_HC_POLL_S = max(0.01, int(os.getenv("HC_POLL_MS", "30")) / 1000.0)
+_CLICK_COOLDOWN_S = max(0.2, float(os.getenv("CLICK_COOLDOWN", "0.8")))
+_HC_CLICK_COOLDOWN_S = max(0.2, float(os.getenv("HC_CLICK_COOLDOWN", "1.0")))
 _MIN_TOKEN_LEN = 20
 _CLICK_OFFSET_X = 30
 _CLICK_OFFSET_Y = 34
@@ -166,6 +166,8 @@ class AsyncEngine:
         self._ua: str = DEFAULT_UA
         self._meta: Dict[str, Any] = {}
         self._cache = TokenCache()
+        self._inflight: Dict[Tuple[Any, ...], asyncio.Future] = {}
+        self._dedup_hits = 0
         self._active = 0
         self._last_mem_check = 0.0
 
@@ -411,6 +413,75 @@ class AsyncEngine:
         assert self._free is not None
 
         started = time.monotonic()
+        flight_key = self._cache.key(sitekey, url, widget_type, action, cdata)
+        leader = self._inflight.get(flight_key)
+        if leader is not None:
+            try:
+                shared = await asyncio.shield(leader)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("dedup_wait_failed: %s", str(exc)[:100])
+                shared = None
+            if shared is not None:
+                out = dict(shared)
+                out["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+                if out.get("status") == "success":
+                    out["cached"] = True
+                    out["attempts"] = 0
+                self._dedup_hits += 1
+                logger.info(
+                    "dedup_hit sitekey=%s status=%s",
+                    sitekey[:10] + "...", out.get("status"),
+                )
+                return out
+
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
+        self._inflight[flight_key] = fut
+        try:
+            result = await self._solve_uncached(
+                url=url, sitekey=sitekey, proxy=proxy,
+                widget_type=widget_type, action=action, cdata=cdata,
+                theme=theme, size=size, language=language,
+                appearance=appearance, execution=execution,
+                started=started,
+            )
+        except BaseException as exc:
+            if not fut.done():
+                fut.set_result({
+                    "token": None,
+                    "elapsed_ms": int((time.monotonic() - started) * 1000),
+                    "useragent": self._ua,
+                    "status": "failed",
+                    "attempts": 0,
+                    "proxy_used": proxy,
+                    "widget_type": widget_type,
+                    "error": f"{type(exc).__name__}: {exc}",
+                })
+            raise
+        finally:
+            if self._inflight.get(flight_key) is fut:
+                del self._inflight[flight_key]
+        if not fut.done():
+            fut.set_result(result)
+        return result
+
+    async def _solve_uncached(
+        self,
+        url: str,
+        sitekey: str,
+        proxy: Optional[str],
+        widget_type: str,
+        action: Optional[str],
+        cdata: Optional[str],
+        theme: str,
+        size: str,
+        language: str,
+        appearance: Optional[str],
+        execution: Optional[str],
+        started: float,
+    ) -> Dict[str, Any]:
+        assert self._free is not None
         try:
             slot = await asyncio.wait_for(self._free.get(), timeout=self.queue_timeout)
         except asyncio.TimeoutError:
@@ -741,6 +812,62 @@ class AsyncEngine:
             await self.start()
         assert self._free is not None
         started = time.monotonic()
+        flight_key = self._cache.key(sitekey, url, "hcaptcha")
+        leader = self._inflight.get(flight_key)
+        if leader is not None:
+            try:
+                shared = await asyncio.shield(leader)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("hc_dedup_wait_failed: %s", str(exc)[:100])
+                shared = None
+            if shared is not None:
+                out = dict(shared)
+                out["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+                if out.get("status") == "success":
+                    out["cached"] = True
+                    out["attempts"] = 0
+                self._dedup_hits += 1
+                logger.info("hc_dedup_hit sitekey=%s", sitekey[:10] + "...")
+                return out
+
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
+        self._inflight[flight_key] = fut
+        try:
+            result = await self._hsolve_uncached(
+                url=url, sitekey=sitekey, proxy=proxy,
+                theme=theme, size=size, started=started,
+            )
+        except BaseException as exc:
+            if not fut.done():
+                fut.set_result({
+                    "token": None,
+                    "elapsed_ms": int((time.monotonic() - started) * 1000),
+                    "useragent": self._ua,
+                    "status": "failed",
+                    "attempts": 0,
+                    "captcha_type": "hcaptcha",
+                    "error": f"{type(exc).__name__}: {exc}",
+                })
+            raise
+        finally:
+            if self._inflight.get(flight_key) is fut:
+                del self._inflight[flight_key]
+        if not fut.done():
+            fut.set_result(result)
+        return result
+
+    async def _hsolve_uncached(
+        self,
+        url: str,
+        sitekey: str,
+        proxy: Optional[str],
+        theme: str,
+        size: str,
+        started: float,
+    ) -> Dict[str, Any]:
+        assert self._free is not None
         try:
             slot = await asyncio.wait_for(self._free.get(), timeout=self.queue_timeout)
         except asyncio.TimeoutError:
@@ -908,4 +1035,6 @@ class AsyncEngine:
             "size": self.pool_size,
             "active": self._active,
             "idle": idle,
+            "inflight": len(self._inflight),
+            "dedup_hits": self._dedup_hits,
         }
