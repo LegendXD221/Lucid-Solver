@@ -2,7 +2,7 @@
 .env
 .env.*
 !.env.example
-
+AGENTS.md
 # --- Uploads & user data ---
 upload/
 tool-results/

@@ -2,22 +2,26 @@
 
 Endpoints
 ---------
-``POST /solve``    Solve a Turnstile challenge.  Body supports url, sitekey,
-                   proxy, widget_type, action, cdata, theme, size, language,
-                   appearance, execution.
-``GET  /health``   Liveness probe with uptime and total solve count.
-``GET  /stats``    Aggregate metrics: success rate, average latency, errors.
+``POST /solve``          Solve a Turnstile challenge.
+``POST /solve/batch``    Solve many challenges concurrently.
+``POST /challenge``      Bypass a Cloudflare managed challenge page.
+``POST /hsolve``         Solve an hCaptcha challenge.
+``GET  /health``         Liveness probe, browser + cache + pool status.
+``GET  /stats``          Latency percentiles, success rate, error buckets.
+``POST /cache/clear``    Drop cached tokens.
+``POST /prewarm``        Ensure the browser pool is up.
 
-The ``/solve`` handler is a **sync** function (``def``, not ``async def``).
-FastAPI automatically runs sync endpoints in a threadpool, which is the
-correct concurrency model for sync patchright/Playwright calls.
-
-Configuration is 100% environment driven - see ``.env.example``.  When
-``API_KEY`` is set, every request must carry ``X-API-Key: <value>``.
+Concurrency
+-----------
+All browser work runs on the asyncio event loop through
+:class:`solver.async_engine.AsyncEngine`: one Chrome process with a pool of
+pre-warmed browser contexts.  Up to ``POOL_SIZE`` solves run in parallel;
+requests beyond that wait in ``asyncio.Queue`` up to ``QUEUE_TIMEOUT``.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -25,6 +29,7 @@ import sys
 import threading
 import time
 from collections import deque
+from contextlib import asynccontextmanager
 from typing import Any, Deque, Dict, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -32,7 +37,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
 from solver import __version__ as SOLVER_VERSION
-from solver.core import TurnstileSolver, get_solver
+from solver.async_engine import AsyncEngine
 from solver.proxy import ProxyManager
 from solver.web import HOMEPAGE_HTML
 
@@ -44,7 +49,7 @@ _LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 
 
 class JsonFormatter(logging.Formatter):
-    """Emit every log record as a single-line JSON object on stdout."""
+    """Emit every log record as a single-line JSON object."""
 
     _SYS_ATTRS = (
         "name", "msg", "args", "levelname", "levelno", "pathname", "filename",
@@ -104,7 +109,10 @@ class _Metrics:
         with self._lock:
             self._solves_total += 1
             elapsed = int(result.get("elapsed_ms", 0))
-            self._latencies_ms.append(elapsed)
+            # Cached answers cost 0ms; keep them out of the latency window
+            # so avg/p95 describe real solves.
+            if not result.get("cached"):
+                self._latencies_ms.append(elapsed)
             status = result.get("status")
             wt = result.get("widget_type", "managed")
             self._widget_types[wt] = self._widget_types.get(wt, 0) + 1
@@ -120,6 +128,7 @@ class _Metrics:
                 "elapsed_ms": elapsed,
                 "attempts": result.get("attempts"),
                 "widget_type": wt,
+                "cached": bool(result.get("cached")),
                 "ts": round(time.time(), 3),
             }
 
@@ -128,8 +137,10 @@ class _Metrics:
             total = self._solves_total
             success = self._solves_success
             failed = self._solves_failed
-            latencies = list(self._latencies_ms)
+            latencies = sorted(self._latencies_ms)
             avg_ms = round(sum(latencies) / len(latencies), 2) if latencies else 0.0
+            p50 = _pct(latencies, 0.50)
+            p95 = _pct(latencies, 0.95)
             success_rate = round((success / total) * 100, 2) if total else 0.0
             return {
                 "uptime_s": round(time.time() - self._started_at, 2),
@@ -138,14 +149,24 @@ class _Metrics:
                 "solves_failed": failed,
                 "success_rate_pct": success_rate,
                 "avg_ms": avg_ms,
+                "p50_ms": p50,
+                "p95_ms": p95,
                 "errors": dict(self._errors),
                 "widget_types": dict(self._widget_types),
                 "last_solve": self._last_solve,
             }
 
 
+def _pct(sorted_values: list, q: float) -> float:
+    if not sorted_values:
+        return 0.0
+    idx = min(len(sorted_values) - 1, int(round((len(sorted_values) - 1) * q)))
+    return float(round(sorted_values[idx], 2))
+
+
 metrics = _Metrics()
 proxy_manager = ProxyManager()
+engine = AsyncEngine()
 
 
 # ---------------------------------------------------------------------------
@@ -259,6 +280,7 @@ class SolveResponse(BaseModel):
     widget_type: str
     proxy_used: Optional[str] = None
     error: Optional[str] = None
+    cached: Optional[bool] = None
 
 
 class HealthResponse(BaseModel):
@@ -271,12 +293,16 @@ class HealthResponse(BaseModel):
 class StatsResponse(BaseModel):
     success_rate_pct: float
     avg_ms: float
+    p50_ms: float = 0.0
+    p95_ms: float = 0.0
     solves_total: int
     solves_success: int
     solves_failed: int
     errors: Dict[str, int]
     widget_types: Dict[str, int]
     uptime_s: float
+    active_solves: int = 0
+    pool_size: int = 0
     last_solve: Optional[Dict[str, Any]] = None
 
 
@@ -293,10 +319,13 @@ class BatchTask(BaseModel):
     proxy: Optional[str] = None
     action: Optional[str] = None
     cdata: Optional[str] = None
+    theme: str = "auto"
+    size: str = "normal"
+    language: str = "auto"
 
 
 class BatchSolveRequest(BaseModel):
-    tasks: list = Field(..., description="List of {url, sitekey, widget_type} objects.")
+    tasks: list[BatchTask] = Field(..., description="List of {url, sitekey, widget_type} objects.")
 
 
 class HSolveRequest(BaseModel):
@@ -311,6 +340,29 @@ class HSolveRequest(BaseModel):
 # App factory
 # ---------------------------------------------------------------------------
 
+@asynccontextmanager
+async def _lifespan(app: FastAPI):
+    await engine.start()
+    logger.info(
+        "api_started",
+        extra={
+            "auth_enabled": _API_KEY is not None,
+            "proxy_pool_size": len(proxy_manager),
+            "log_level": _LOG_LEVEL,
+            "headless": os.getenv("HEADLESS", "true").lower() in ("1", "true", "yes", "on"),
+            "max_retries": int(os.getenv("MAX_RETRIES", "2")),
+            "solve_timeout": int(os.getenv("SOLVE_TIMEOUT", "20")),
+            "browser_type": os.getenv("BROWSER_TYPE", "chrome"),
+            "pool_size": engine.pool_size,
+            "version": SOLVER_VERSION,
+        },
+    )
+    try:
+        yield
+    finally:
+        await engine.stop()
+
+
 def create_app() -> FastAPI:
     app = FastAPI(
         title="Lucid Turnstile Solver",
@@ -318,6 +370,7 @@ def create_app() -> FastAPI:
         description="Cloudflare Turnstile token solver API (patchright-based, all widget types).",
         docs_url="/docs",
         redoc_url=None,
+        lifespan=_lifespan,
     )
 
     @app.middleware("http")
@@ -339,30 +392,35 @@ def create_app() -> FastAPI:
 
     @app.get("/health", tags=["meta"])
     async def health():
-        """Comprehensive health check — browser, cache, proxy status."""
+        """Comprehensive health check — browser, cache, proxy, pool status."""
         snap = metrics.snapshot()
-        solver = get_solver()
         return {
             "status": "ok",
             "uptime": round(snap["uptime_s"], 2),
             "solves_total": snap["solves_total"],
             "auth_enabled": _API_KEY is not None,
-            "browser_alive": solver.browser_alive,
-            "cache": solver.cache_stats,
+            "browser_alive": engine.browser_alive,
+            "cache": engine.cache_stats,
+            "pool": engine.pool_stats,
         }
 
     @app.get("/stats", response_model=StatsResponse, tags=["meta"])
     async def stats(_: None = Depends(_verify_api_key)) -> StatsResponse:
         snap = metrics.snapshot()
+        pool = engine.pool_stats
         return StatsResponse(
             success_rate_pct=snap["success_rate_pct"],
             avg_ms=snap["avg_ms"],
+            p50_ms=snap["p50_ms"],
+            p95_ms=snap["p95_ms"],
             solves_total=snap["solves_total"],
             solves_success=snap["solves_success"],
             solves_failed=snap["solves_failed"],
             errors=snap["errors"],
             widget_types=snap["widget_types"],
             uptime_s=snap["uptime_s"],
+            active_solves=pool["active"],
+            pool_size=pool["size"],
             last_solve=snap["last_solve"],
         )
 
@@ -372,9 +430,7 @@ def create_app() -> FastAPI:
         tags=["solver"],
         dependencies=[Depends(_verify_api_key)],
     )
-    # NOTE: ``def`` (not ``async def``) — FastAPI runs sync endpoints in a
-    # threadpool, which is the correct model for sync patchright calls.
-    def solve(req: SolveRequest) -> SolveResponse:
+    async def solve(req: SolveRequest) -> JSONResponse:
         proxy = req.proxy
         if not proxy and req.use_pool_proxy:
             proxy = proxy_manager.rotate()
@@ -393,8 +449,7 @@ def create_app() -> FastAPI:
             },
         )
 
-        solver = get_solver()
-        result = solver.solve(
+        result = await engine.solve(
             url=req.url,
             sitekey=req.sitekey,
             proxy=proxy,
@@ -415,54 +470,70 @@ def create_app() -> FastAPI:
                 status_code=502,
                 content=SolveResponse(**result).model_dump(),
             )
-        return SolveResponse(**result)
+        return JSONResponse(status_code=200, content=SolveResponse(**result).model_dump())
 
     @app.post("/challenge", tags=["solver"], dependencies=[Depends(_verify_api_key)])
-    def challenge(req: 'ChallengeRequest') -> JSONResponse:
+    async def challenge(req: 'ChallengeRequest') -> JSONResponse:
         """Bypass a Cloudflare managed challenge page."""
-        solver = get_solver()
-        result = solver.challenge(url=req.url, proxy=req.proxy, timeout=req.timeout or 30)
-        metrics.record(result)  # Record challenge bypasses in stats.
+        result = await engine.challenge(
+            url=req.url, proxy=req.proxy, timeout=req.timeout or 30,
+        )
+        metrics.record(result)
         code = 200 if result.get("status") == "success" else 502
         return JSONResponse(status_code=code, content=result)
 
     @app.post("/hsolve", tags=["solver"], dependencies=[Depends(_verify_api_key)])
-    def hsolve(req: 'HSolveRequest') -> JSONResponse:
+    async def hsolve(req: 'HSolveRequest') -> JSONResponse:
         """Solve an hCaptcha challenge."""
-        solver = get_solver()
-        result = solver.hsolve(
+        result = await engine.hsolve(
             url=req.url, sitekey=req.sitekey,
             proxy=req.proxy, theme=req.theme, size=req.size,
         )
-        metrics.record(result)  # Record hCaptcha solves in stats too.
+        metrics.record(result)
         if result.get("status") == "success":
             return JSONResponse(status_code=200, content=result)
         return JSONResponse(status_code=502, content=result)
 
     @app.post("/solve/batch", tags=["solver"], dependencies=[Depends(_verify_api_key)])
-    def solve_batch(req: 'BatchSolveRequest') -> JSONResponse:
-        """Solve multiple Turnstile challenges at once.
+    async def solve_batch(req: 'BatchSolveRequest') -> JSONResponse:
+        """Solve multiple Turnstile challenges concurrently.
 
         Body: ``{"tasks": [{"url":"...","sitekey":"0x4AAA..."}, ...]}``
         Returns a list of results in the same order. Cache hits return instantly.
+        Tasks run in parallel up to POOL_SIZE; extra tasks queue.
         """
-        solver = get_solver()
-        results = solver.solve_batch(req.tasks)
-        return JSONResponse(status_code=200, content={"results": results})
+        async def _run_one(task: BatchTask) -> Dict[str, Any]:
+            try:
+                return await engine.solve(
+                    url=task.url,
+                    sitekey=task.sitekey,
+                    proxy=task.proxy,
+                    widget_type=task.widget_type,
+                    action=task.action,
+                    cdata=task.cdata,
+                    theme=task.theme,
+                    size=task.size,
+                    language=task.language,
+                )
+            except Exception as exc:
+                return {"status": "failed", "error": str(exc), "elapsed_ms": 0}
+
+        results = await asyncio.gather(*[_run_one(t) for t in req.tasks])
+        for r in results:
+            metrics.record(r)
+        return JSONResponse(status_code=200, content={"results": list(results)})
 
     @app.post("/cache/clear", tags=["meta"], dependencies=[Depends(_verify_api_key)])
-    def clear_cache() -> dict:
+    async def clear_cache() -> dict:
         """Clear the token cache."""
-        solver = get_solver()
-        solver._cache.clear()
-        return {"status": "cleared", "cache": solver.cache_stats}
+        engine.clear_cache()
+        return {"status": "cleared", "cache": engine.cache_stats}
 
     @app.post("/prewarm", tags=["meta"], dependencies=[Depends(_verify_api_key)])
-    def prewarm() -> dict:
-        """Start the browser immediately so the next solve is fast."""
-        solver = get_solver()
-        solver.prewarm()
-        return {"status": "prewarmed", "browser_alive": solver.browser_alive}
+    async def prewarm() -> dict:
+        """Ensure the browser pool is up and warm."""
+        await engine.prewarm()
+        return {"status": "prewarmed", "browser_alive": engine.browser_alive}
 
     @app.get("/", tags=["meta"], response_class=HTMLResponse)
     async def root() -> HTMLResponse:
@@ -473,19 +544,6 @@ def create_app() -> FastAPI:
 
 app = create_app()
 
-logger.info(
-    "api_started",
-    extra={
-        "auth_enabled": _API_KEY is not None,
-        "proxy_pool_size": len(proxy_manager),
-        "log_level": _LOG_LEVEL,
-        "headless": os.getenv("HEADLESS", "true").lower() in ("1", "true", "yes", "on"),
-        "max_retries": int(os.getenv("MAX_RETRIES", "3")),
-        "solve_timeout": int(os.getenv("SOLVE_TIMEOUT", "30")),
-        "browser_type": os.getenv("BROWSER_TYPE", "chromium"),
-    },
-)
-
 
 if __name__ == "__main__":
     import uvicorn
@@ -494,6 +552,6 @@ if __name__ == "__main__":
         "solver.api:app",
         host=os.getenv("HOST", "0.0.0.0"),
         port=int(os.getenv("PORT", "8000")),
-        workers=int(os.getenv("WORKERS", "4")),
+        workers=int(os.getenv("WORKERS", "1")),
         log_config=None,
     )

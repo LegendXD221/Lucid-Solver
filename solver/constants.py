@@ -87,34 +87,36 @@ HTML_TEMPLATE: str = """<!DOCTYPE html>
         window.__tsExecuted = false;
         window.__tsConfig = __CONFIG_JSON__;
 
+        // DOM attributes survive patchright's isolated evaluate() world, so
+        // the Python side can observe callbacks through getAttribute().
+        function __tsAttr(name, value) {
+            try { document.documentElement.setAttribute(name, value); } catch (e) {}
+        }
+
         function __tsLoad() {
             try {
-                // Merge caller config over the callback wiring.  Caller
-                // provides sitekey/appearance/execution/etc.; we always
-                // supply the callback hooks so Python can observe state.
                 var cfg = Object.assign({
-                    callback: function(token) { window.__tsToken = token; },
+                    callback: function(token) {
+                        window.__tsToken = token;
+                        __tsAttr('data-ts-token', token);
+                    },
                     'error-callback': function(code) {
-                        window.__tsError = 'error:' + String(code || 'unknown');
+                        var m = 'error:' + String(code || 'unknown');
+                        window.__tsError = m;
+                        __tsAttr('data-ts-err', m);
                     },
                     'expired-callback': function() {
                         window.__tsError = 'expired';
                         window.__tsToken = null;
+                        __tsAttr('data-ts-err', 'expired');
                     },
-                    'timeout-callback': function() {
-                        window.__tsError = 'timeout';
-                    },
-                    'unsupported-callback': function() {
-                        window.__tsError = 'unsupported';
-                    }
+                    'timeout-callback': function() { __tsAttr('data-ts-err', 'timeout'); },
+                    'unsupported-callback': function() { __tsAttr('data-ts-err', 'unsupported'); }
                 }, window.__tsConfig);
 
                 window.__tsWidgetId = turnstile.render('#cf-turnstile', cfg);
                 window.__tsReady = true;
 
-                // Invisible / execute widgets need an explicit execute()
-                // call to start the challenge.  Delay slightly so the widget
-                // is fully mounted first.
                 var needsExecute = (cfg.execution === 'execute')
                     || (cfg.appearance === 'execute');
                 if (needsExecute) {
@@ -123,12 +125,12 @@ HTML_TEMPLATE: str = """<!DOCTYPE html>
                             turnstile.execute(window.__tsWidgetId);
                             window.__tsExecuted = true;
                         } catch (e) {
-                            window.__tsError = 'execute:' + e.message;
+                            __tsAttr('data-ts-err', 'execute:' + e.message);
                         }
-                    }, 300);
+                    }, 0);
                 }
             } catch (e) {
-                window.__tsError = 'load:' + e.message;
+                __tsAttr('data-ts-err', 'load:' + e.message);
             }
         }
     </script>

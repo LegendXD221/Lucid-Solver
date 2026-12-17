@@ -46,21 +46,33 @@ HCAPTCHA_HTML = """<!DOCTYPE html>
         window.__hcError = null;
         window.__hcWidgetId = null;
 
+        function __hcAttr(name, value) {
+            try { document.documentElement.setAttribute(name, value); } catch (e) {}
+        }
+
         function __hcLoad() {
             try {
                 hcaptcha.render('#h-captcha', {
                     sitekey: "__SITEKEY__",
-                    callback: function(token) { window.__hcToken = token; },
-                    'error-callback': function(err) { window.__hcError = 'error:' + (err || 'unknown'); },
-                    'expired-callback': function() { window.__hcError = 'expired'; window.__hcToken = null; },
-                    'close-callback': function() { window.__hcError = 'closed'; },
-                    'chalexpired-callback': function() { window.__hcError = 'chalexpired'; },
+                    callback: function(token) {
+                        window.__hcToken = token;
+                        __hcAttr('data-hc-token', token);
+                    },
+                    'error-callback': function(err) {
+                        var m = 'error:' + (err || 'unknown');
+                        window.__hcError = m;
+                        __hcAttr('data-hc-err', m);
+                    },
+                    'expired-callback': function() { window.__hcError = 'expired'; window.__hcToken = null; __hcAttr('data-hc-err', 'expired'); },
+                    'close-callback': function() { __hcAttr('data-hc-err', 'closed'); },
+                    'chalexpired-callback': function() { __hcAttr('data-hc-err', 'chalexpired'); },
                     theme: "__THEME__",
                     size: "__SIZE__"
                 });
                 window.__hcWidgetId = true;
             } catch(e) {
                 window.__hcError = 'load:' + e.message;
+                __hcAttr('data-hc-err', 'load:' + e.message);
             }
         }
     </script>
