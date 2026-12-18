@@ -20,7 +20,7 @@ ENV PYTHONUNBUFFERED=1 \
     TZ=UTC \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
-    HEADLESS=true \
+    HEADLESS=false \
     HOST=0.0.0.0 \
     PORT=8000 \
     WORKERS=4 \
@@ -28,7 +28,7 @@ ENV PYTHONUNBUFFERED=1 \
 
 # System deps + Google Chrome (real .deb from Google's repo).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        wget gnupg ca-certificates curl tini \
+        wget gnupg ca-certificates curl tini xvfb \
         fonts-liberation fonts-noto-color-emoji \
         libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 \
         libdrm2 libdbus-1-3 libxkbcommon0 libxcomposite1 libxdamage1 \

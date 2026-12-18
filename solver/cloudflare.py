@@ -60,7 +60,7 @@ _PROXY_ERROR_HINTS = (
 )
 _WS_KEYS = (
     "FOyWLycLacw35PbZpwK8Q3N6ouw6PBQ2snZHMIDmXrUXoCUXv7XgOiVlrl9NMn2p",
-    "FMEB197nNpP8ge1zElwAHAqufR3U7KZ4jIDqBPQzous0k5cUkjQ96994zIM0qSFd",
+    "FMEB197nMpP8ge1zElwAHAqufR3U7KZ4jIDqBPQzous0k5cUkjQ96994zIM0qSFd",
 )
 _CLICK_TEXT_RE = re.compile(
     r"(access|continue|unlock|open\s+link|get\s+link|proceed|verify|done|"
@@ -532,17 +532,16 @@ async def _cdp_clickables(page: Any) -> List[Dict[str, Any]]:
                 )
             except Exception:
                 continue
-            for node_id in (result.get("nodeIds") or [])[:25]:
+            for ordinal, node_id in enumerate((result.get("nodeIds") or [])[:25]):
                 if node_id in seen:
                     continue
                 seen.add(node_id)
                 try:
-                    await cdp.send("DOM.scrollIntoViewIfNeeded", {"nodeId": node_id})
-                except Exception:
-                    pass
-                try:
                     box = await cdp.send("DOM.getBoxModel", {"nodeId": node_id})
-                    quad = box.get("model", {}).get("content") or []
+                    model = box.get("model", {})
+                    # Use the border quad: the content box excludes asymmetric
+                    # padding and its center is not the visual button center.
+                    quad = model.get("border") or model.get("content") or []
                     if len(quad) < 8:
                         continue
                     xs = quad[0::2]
@@ -560,10 +559,11 @@ async def _cdp_clickables(page: Any) -> List[Dict[str, Any]]:
                     text = re.sub(r"\s+", " ", text).strip()[:140]
                     found.append({
                         "selector": selector,
+                        "ordinal": ordinal,
                         "text": text,
                         "outer": outer[:240],
-                        "x": sum(xs) / 4.0,
-                        "y": sum(ys) / 4.0,
+                        "x": (min(xs) + max(xs)) / 2.0,
+                        "y": (min(ys) + max(ys)) / 2.0,
                         "w": width,
                         "h": height,
                     })
@@ -572,6 +572,82 @@ async def _cdp_clickables(page: Any) -> List[Dict[str, Any]]:
         return found
     except Exception:
         return []
+    finally:
+        if cdp is not None:
+            try:
+                await cdp.detach()
+            except Exception:
+                pass
+
+
+async def _cdp_click_target(page: Any, candidate: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Scroll the chosen candidate into view and return its fresh click point."""
+    cdp = None
+    try:
+        cdp = await page.context.new_cdp_session(page)
+        doc = await cdp.send("DOM.getDocument", {"depth": 1, "pierce": False})
+        root_id = doc.get("root", {}).get("nodeId")
+        if not root_id:
+            return None
+        selector = candidate.get("selector") or ""
+        try:
+            result = await cdp.send(
+                "DOM.querySelectorAll",
+                {"nodeId": root_id, "selector": selector},
+            )
+        except Exception:
+            return None
+        node_ids = (result.get("nodeIds") or [])[:25]
+        expected = str(candidate.get("outer") or "")[:120]
+        target_id = None
+        ordinal = int(candidate.get("ordinal", -1))
+        if 0 <= ordinal < len(node_ids):
+            node_id = node_ids[ordinal]
+            try:
+                outer = (
+                    await cdp.send("DOM.getOuterHTML", {"nodeId": node_id})
+                ).get("outerHTML", "")
+                if not expected or outer[:120] == expected:
+                    target_id = node_id
+            except Exception:
+                pass
+        if target_id is None:
+            for node_id in node_ids:
+                try:
+                    outer = (
+                        await cdp.send("DOM.getOuterHTML", {"nodeId": node_id})
+                    ).get("outerHTML", "")
+                except Exception:
+                    continue
+                if not expected or outer[:120] == expected:
+                    target_id = node_id
+                    break
+        if target_id is None:
+            return None
+        try:
+            await cdp.send("DOM.scrollIntoViewIfNeeded", {"nodeId": target_id})
+        except Exception:
+            return None
+        await asyncio.sleep(0.2)
+        box = await cdp.send("DOM.getBoxModel", {"nodeId": target_id})
+        model = box.get("model", {})
+        quad = model.get("border") or model.get("content") or []
+        if len(quad) < 8:
+            return None
+        xs = quad[0::2]
+        ys = quad[1::2]
+        width = max(xs) - min(xs)
+        height = max(ys) - min(ys)
+        if width < 8 or height < 8:
+            return None
+        return {
+            "x": (min(xs) + max(xs)) / 2.0,
+            "y": (min(ys) + max(ys)) / 2.0,
+            "w": width,
+            "h": height,
+        }
+    except Exception:
+        return None
     finally:
         if cdp is not None:
             try:
@@ -826,6 +902,43 @@ async def clear_cloudflare_challenge(
 
 # ── work.ink in-page driver ─────────────────────────────────────────────────
 
+async def _workink_auth_gate(page: Any) -> Dict[str, Any]:
+    """Detect the Work.ink sign-in modal without touching patched globals."""
+    js = """() => {
+        const body = ((document.body && document.body.innerText) || '')
+            .replace(/\\s+/g, ' ').trim();
+        const modals = typeof document.getElementsByClassName === 'function'
+            ? document.getElementsByClassName('main-modal') : [];
+        if (!modals || !modals.length) {
+            return {required: false, modalCount: 0, body: body.slice(0, 160)};
+        }
+        const modal = modals[0];
+        const text = ((modal.innerText || body || '') + '')
+            .replace(/\\s+/g, ' ').trim();
+        const low = text.toLowerCase();
+        const required = low.includes('sign in')
+            || low.includes('log in to use work.ink premium')
+            || low.includes('continue with email')
+            || low.includes('verification code');
+        return {required, text: text.slice(0, 200), modalCount: modals.length};
+    }"""
+    try:
+        result = await page.evaluate(js)
+    except Exception as exc:
+        return {"required": False, "error": f"{type(exc).__name__}: {str(exc)[:120]}"}
+    if isinstance(result, dict) and result.get("required"):
+        return {
+            "required": True,
+            "text": str(result.get("text") or "")[:200],
+        }
+    return {
+        "required": False,
+        "error": "",
+        "modal_count": int(result.get("modalCount") or 0) if isinstance(result, dict) else 0,
+        "body": str(result.get("body") or "")[:160] if isinstance(result, dict) else "",
+    }
+
+
 async def drive_workink(
     page: Any,
     timeout: float,
@@ -838,6 +951,9 @@ async def drive_workink(
     click_state: Dict[str, float] = {}
     last_click_at = 0.0
     last_click_sig = ""
+    last_gate_check = 0.0
+    auth_required = False
+    auth_detail = ""
     clicks = 0
     app_html = ""
     final_url = ""
@@ -858,9 +974,45 @@ async def drive_workink(
             final_url = current_url
             if not app_html:
                 app_html = await _page_html(page)
-            else:
-                # refresh occasionally so the response shows the latest DOM state
-                app_html = await _page_html(page)
+            now = time.monotonic()
+            if now - last_gate_check >= 0.5:
+                last_gate_check = now
+                gate = await _workink_auth_gate(page)
+                if gate.get("required"):
+                    auth_required = True
+                    auth_detail = str(gate.get("text") or "")[:200]
+                    app_html = await _page_html(page)
+                    logger.info(
+                        "workink_auth_gate detail=%s",
+                        redact_proxy(auth_detail, None),
+                    )
+                    break
+                if gate.get("error"):
+                    logger.info(
+                        "workink_auth_gate_error err=%s",
+                        redact_proxy(str(gate.get("error") or ""), None)[:160],
+                    )
+                elif "value your privacy" in str(gate.get("body") or "").lower():
+                    consent = await _cdp_clickables(page)
+                    agree = None
+                    for item in consent:
+                        low = str(item.get("text") or "").lower()
+                        if low in ("agree", "accept", "accept all", "consent",
+                                   "i agree", "allow all"):
+                            agree = item
+                            break
+                    if agree is not None:
+                        point = await _cdp_click_target(page, agree)
+                        if point is not None:
+                            logger.info(
+                                "workink_consent_click text=%r pos=%.0f,%.0f",
+                                str(agree.get("text") or "")[:40],
+                                point["x"], point["y"],
+                            )
+                            await human_click(page, point["x"], point["y"])
+                            clicks += 1
+                            await asyncio.sleep(0.4)
+                            continue
 
         # If the page navigated to the destination itself, honour it.
         if current_url.startswith(("http://", "https://")) and "work.ink" not in host:
@@ -889,16 +1041,20 @@ async def drive_workink(
             last_candidates = candidates
             candidate = _pick_click(candidates)
             if candidate is not None:
-                sig = f"{candidate.get('text','')}|{int(candidate.get('x',0))}|{int(candidate.get('y',0))}"
+                point = await _cdp_click_target(page, candidate)
+                if point is None:
+                    await asyncio.sleep(0.25)
+                    continue
+                sig = f"{candidate.get('text','')}|{int(point['x'])}|{int(point['y'])}"
                 if sig != last_click_sig or now - last_click_at > 5.0:
                     logger.info(
                         "workink_click text=%r selector=%s pos=%.0f,%.0f",
                         candidate.get("text", "")[:60],
                         candidate.get("selector", ""),
-                        candidate.get("x", 0),
-                        candidate.get("y", 0),
+                        point["x"],
+                        point["y"],
                     )
-                    await human_click(page, candidate["x"], candidate["y"])
+                    await human_click(page, point["x"], point["y"])
                     clicks += 1
                     last_click_at = time.monotonic()
                     last_click_sig = sig
@@ -916,10 +1072,19 @@ async def drive_workink(
             final_url = page.url or ""
         except Exception:
             final_url = ""
+    if ok:
+        reason = "unlocked"
+        detail = ""
+    elif auth_required:
+        reason = "workink_auth_required"
+        detail = "Work.ink sign-in modal requires a customer session token: " + auth_detail
+    else:
+        reason = "workink_timeout"
+        detail = ""
     summary = session.summary()
     logger.info(
-        "workink_driver_done ok=%s elapsed_ms=%d clicks=%d events=%d gates=%s",
-        ok, elapsed_ms, clicks, summary.get("event_count", 0), summary.get("gates"),
+        "workink_driver_done ok=%s reason=%s elapsed_ms=%d clicks=%d events=%d gates=%s",
+        ok, reason, elapsed_ms, clicks, summary.get("event_count", 0), summary.get("gates"),
     )
     return {
         "ok": ok,
@@ -927,7 +1092,8 @@ async def drive_workink(
         "verdict": {
             "unlocked": ok,
             "destination": destination,
-            "reason": "unlocked" if ok else "workink_timeout",
+            "reason": reason,
+            "authRequired": auth_required,
         },
         "html": app_html,
         "final_url": final_url,
@@ -939,5 +1105,7 @@ async def drive_workink(
             {"text": c.get("text", ""), "selector": c.get("selector", "")}
             for c in last_candidates[-8:]
         ],
-        "error": "" if ok else "workink_timeout",
+        "authRequired": auth_required,
+        "detail": detail,
+        "error": "" if ok else reason,
     }

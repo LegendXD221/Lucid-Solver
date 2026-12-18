@@ -5,6 +5,7 @@ Endpoints
 ``POST /solve``          Solve a Turnstile challenge.
 ``POST /solve/batch``    Solve many challenges concurrently.
 ``POST /challenge``      Bypass a Cloudflare managed challenge page.
+``POST /workink``        Clear Cloudflare and drive a work.ink link session.
 ``POST /hsolve``         Solve an hCaptcha challenge.
 ``GET  /health``         Liveness probe, browser + cache + pool status.
 ``GET  /stats``          Latency percentiles, success rate, error buckets.
@@ -320,6 +321,10 @@ class WorkInkRequest(BaseModel):
     proxy: Optional[str] = Field(None, description="Per-request sticky proxy override.")
     timeout: Optional[int] = Field(90, description="Total challenge + unlock timeout in seconds.")
     use_pool_proxy: bool = Field(False, description="Rotate a proxy from PROXY_LIST when proxy is unset.")
+    customerToken: Optional[str] = Field(
+        None,
+        description="Optional Work.ink customer session token (localStorage.customerToken).",
+    )
 
     @field_validator("url")
     @classmethod
@@ -371,6 +376,7 @@ async def _lifespan(app: FastAPI):
             "proxy_pool_size": len(proxy_manager),
             "log_level": _LOG_LEVEL,
             "headless": os.getenv("HEADLESS", "true").lower() in ("1", "true", "yes", "on"),
+            "display": os.getenv("DISPLAY", ""),
             "max_retries": int(os.getenv("MAX_RETRIES", "2")),
             "solve_timeout": int(os.getenv("SOLVE_TIMEOUT", "20")),
             "browser_type": os.getenv("BROWSER_TYPE", "chrome"),
@@ -421,6 +427,8 @@ def create_app() -> FastAPI:
             "solves_total": snap["solves_total"],
             "auth_enabled": _API_KEY is not None,
             "browser_alive": engine.browser_alive,
+            "headless": engine.headless,
+            "display": os.getenv("DISPLAY", ""),
             "cache": engine.cache_stats,
             "pool": engine.pool_stats,
         }
@@ -518,6 +526,7 @@ def create_app() -> FastAPI:
                 logger.warning("pool_proxy_requested_but_empty")
         result = await engine.workink(
             url=req.url, proxy=proxy, timeout=req.timeout or 90,
+            customer_token=req.customerToken,
         )
         metrics.record(result)
         code = 200 if result.get("ok") else 502

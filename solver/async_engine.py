@@ -25,6 +25,7 @@ import shutil
 import socket
 import tempfile
 import time
+from contextlib import asynccontextmanager
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import quote, urlparse
 
@@ -150,6 +151,22 @@ def _ua_from_version(version: str) -> Tuple[str, Dict[str, Any]]:
     return ua, meta
 
 
+@asynccontextmanager
+async def _timed_acquire(lock: asyncio.Lock, timeout: float):
+    """Acquire a session lock with a hard wait budget; yield whether it landed."""
+    acquired = False
+    try:
+        await asyncio.wait_for(lock.acquire(), timeout=max(0.1, float(timeout)))
+        acquired = True
+    except asyncio.TimeoutError:
+        pass
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            lock.release()
+
+
 class _Slot:
     __slots__ = ("idx", "ctx", "page", "solves")
 
@@ -243,8 +260,8 @@ class AsyncEngine:
                 self._free.put_nowait(slot)
             self._started = True
             logger.info(
-                "engine_started pool=%d chrome=%s headless=%s",
-                self.pool_size, version, self.headless,
+                "engine_started pool=%d chrome=%s headless=%s display=%s",
+                self.pool_size, version, self.headless, os.getenv("DISPLAY", ""),
             )
 
     async def stop(self) -> None:
@@ -321,6 +338,30 @@ class AsyncEngine:
                 },
                 permissions=["geolocation", "notifications"],
                 locale=geo["locale"],
+            )
+        return opts
+
+    async def _challenge_ctx_options(self, proxy: Optional[str]) -> Dict[str, Any]:
+        # Context-level locale emulation (Emulation.setLocaleOverride) is a clear
+        # automation signal on Cloudflare managed challenges and traps the widget
+        # in an endless clearance loop. Keep challenge contexts native: real
+        # browser UA/client hints, default locale, no UA override.
+        opts: Dict[str, Any] = {
+            "ignore_https_errors": True,
+            "viewport": {"width": 1280, "height": 800},
+        }
+        if proxy:
+            p = BrowserLauncher.parse_proxy(proxy)
+            geo = await asyncio.to_thread(_lookup_proxy_geo, p["server"])
+            opts.update(
+                proxy=p,
+                timezone_id=geo["timezone"],
+                geolocation={
+                    "latitude": geo["latitude"],
+                    "longitude": geo["longitude"],
+                    "accuracy": 0.7,
+                },
+                permissions=["geolocation", "notifications"],
             )
         return opts
 
@@ -913,9 +954,9 @@ class AsyncEngine:
             await self._evict_challenge_session_locked()
             if self._browser is None or not self._browser.is_connected():
                 raise RuntimeError("browser_disconnected")
-            # Keep UA + client hints identical to the warm contexts; native
-            # headless Chrome advertises HeadlessChrome in its UA string.
-            opts = await self._ctx_options(proxy)
+            # Native headless Chrome UA/client hints stay perfectly consistent;
+            # challenge contexts must not emulate locale or UA.
+            opts = await self._challenge_ctx_options(proxy)
             digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:20]
             state_path = os.path.join(self._challenge_state_dir, f"{digest}.json")
             if os.path.isfile(state_path):
@@ -931,7 +972,6 @@ class AsyncEngine:
                 "lock": asyncio.Lock(),
                 "last_used": time.monotonic(),
                 "state_path": state_path,
-                "locale": opts.get("locale", "en-US"),
             }
             self._challenge_sessions[key] = sess
             return sess
@@ -1050,7 +1090,29 @@ class AsyncEngine:
             }
         self._active += 1
         try:
-            async with sess["lock"]:
+            wait_budget = max(1.0, float(timeout) - (time.monotonic() - started))
+            async with _timed_acquire(sess["lock"], wait_budget) as acquired:
+                if not acquired:
+                    elapsed = int((time.monotonic() - started) * 1000)
+                    logger.warning(
+                        "challenge_failed host=%s error=challenge_queue_timeout elapsed_ms=%d",
+                        host, elapsed,
+                    )
+                    return {
+                        "ok": False, "status": "failed",
+                        "error": "challenge_queue_timeout",
+                        "detail": (
+                            f"waited {elapsed}ms for the shared challenge session; "
+                            "another challenge/workink request is still running"
+                        ),
+                        "url": url, "finalUrl": url,
+                        "cookies": [], "cookieObjects": [], "cf_clearance": "",
+                        "userAgent": self._ua,
+                        "clientHints": client_hints(self._meta),
+                        "proxy": proxy, "html": "",
+                        "elapsedMs": elapsed, "elapsed_ms": elapsed,
+                        "widget_type": "cloudflare",
+                    }
                 ctx = sess["ctx"]
                 cached_cookies = self._cached_clearance(sess, host)
                 if cached_cookies:
@@ -1068,10 +1130,10 @@ class AsyncEngine:
                 tracker = PageTracker(url)
                 try:
                     page = await ctx.new_page()
-                    await self._apply_ua_override(ctx, page, sess.get("locale", "en-US"))
                     tracker.attach(page)
+                    remaining = max(1.0, float(timeout) - (time.monotonic() - started))
                     ch = await clear_cloudflare_challenge(
-                        page, url, max(1.0, float(timeout)), tracker,
+                        page, url, remaining, tracker,
                         cached_cookies=cached_cookies,
                     )
                     cookies = await ctx.cookies()
@@ -1150,7 +1212,8 @@ class AsyncEngine:
             self._active -= 1
 
     async def workink(self, url: str, proxy: Optional[str] = None,
-                      timeout: float = 90) -> Dict[str, Any]:
+                      timeout: float = 90,
+                      customer_token: Optional[str] = None) -> Dict[str, Any]:
         """Clear Cloudflare, then drive work.ink's own protocol to s_lkds.url."""
         if not self._started:
             await self.start()
@@ -1174,7 +1237,33 @@ class AsyncEngine:
             }
         self._active += 1
         try:
-            async with sess["lock"]:
+            wait_budget = max(1.0, timeout - (time.monotonic() - started))
+            async with _timed_acquire(sess["lock"], wait_budget) as acquired:
+                if not acquired:
+                    elapsed = int((time.monotonic() - started) * 1000)
+                    logger.warning(
+                        "workink_failed host=%s reason=challenge_queue_timeout elapsed_ms=%d",
+                        host, elapsed,
+                    )
+                    return {
+                        "ok": False, "status": "failed",
+                        "error": "challenge_queue_timeout",
+                        "detail": (
+                            f"waited {elapsed}ms for the shared challenge session; "
+                            "another challenge/workink request is still running"
+                        ),
+                        "url": url, "finalUrl": url, "destination": None,
+                        "verdict": {
+                            "unlocked": False, "destination": None,
+                            "reason": "challenge_queue_timeout",
+                        },
+                        "cookies": [], "cookieObjects": [], "cf_clearance": "",
+                        "userAgent": self._ua,
+                        "clientHints": client_hints(self._meta),
+                        "proxy": proxy, "html": "",
+                        "elapsedMs": elapsed, "elapsed_ms": elapsed,
+                        "widget_type": "workink",
+                    }
                 ctx = sess["ctx"]
                 cached_cookies = self._cached_clearance(sess, host)
                 if cached_cookies:
@@ -1193,10 +1282,11 @@ class AsyncEngine:
                 ws_session = WorkInkSession()
                 try:
                     page = await ctx.new_page()
-                    await self._apply_ua_override(ctx, page, sess.get("locale", "en-US"))
                     tracker.attach(page)
                     ws_session.attach(page)
-                    challenge_budget = min(timeout, 45.0)
+                    challenge_budget = min(
+                        max(1.0, timeout - (time.monotonic() - started)), 45.0,
+                    )
                     ch = await clear_cloudflare_challenge(
                         page, url, challenge_budget, tracker,
                         cached_cookies=cached_cookies,
@@ -1226,7 +1316,27 @@ class AsyncEngine:
                     drive: Dict[str, Any] = {}
                     elapsed_challenge_ms = int((time.monotonic() - started) * 1000)
                     if cleared:
-                        remaining = max(10.0, timeout - (time.monotonic() - started))
+                        if customer_token:
+                            try:
+                                injected = await page.evaluate(
+                                    "(t) => { try { localStorage.setItem('customerToken', t); return true; } catch (e) { return false; } }",
+                                    str(customer_token),
+                                )
+                            except Exception:
+                                injected = False
+                            if injected:
+                                reload_budget = min(
+                                    20.0,
+                                    max(3.0, timeout - (time.monotonic() - started)),
+                                )
+                                try:
+                                    await page.reload(
+                                        wait_until="domcontentloaded",
+                                        timeout=int(reload_budget * 1000),
+                                    )
+                                except Exception:
+                                    pass
+                        remaining = max(1.0, timeout - (time.monotonic() - started))
                         drive = await drive_workink(
                             page, remaining, tracker, ws_session,
                         )
@@ -1243,13 +1353,14 @@ class AsyncEngine:
                         reason = error or "challenge_failed"
                     elif not destination:
                         reason = drive.get("error") or "workink_timeout"
+                        detail = drive.get("detail") or detail
                     else:
                         reason = "unlocked"
                     payload: Dict[str, Any] = {
                         "ok": ok,
                         "status": "success" if ok else "failed",
                         "error": None if ok else reason,
-                        "detail": detail if not cleared else "",
+                        "detail": detail if not ok else "",
                         "url": final_url or url,
                         "finalUrl": final_url or url,
                         "title": ch.get("title", ""),
@@ -1262,6 +1373,7 @@ class AsyncEngine:
                             "destination": destination,
                             "reason": reason,
                             "gates": ws_session.gates[:40],
+                            "authRequired": bool(drive.get("authRequired", False)),
                         },
                         "ws": drive.get("ws") or ws_session.summary(),
                         "clicks": int(ch.get("clicks", 0)) + int(drive.get("clicks", 0)),

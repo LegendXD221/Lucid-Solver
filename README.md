@@ -111,7 +111,7 @@ uvicorn solver.api:app --host 0.0.0.0 --port 8000 --workers 4
 | `WORKERS`       | `4`         | Uvicorn worker count.                                                |
 | `LOG_LEVEL`     | `INFO`      | `DEBUG` \| `INFO` \| `WARNING` \| `ERROR`.                          |
 | `API_KEY`       | *(empty)*   | When set, every request must send `X-API-Key: <value>`.             |
-| `HEADLESS`      | `true`      | Run the browser without a window.                                    |
+| `HEADLESS`      | `true`      | Run the browser without a window. Set `false` for Cloudflare managed challenges; `start.sh` launches Xvfb automatically when `DISPLAY` is unset. |
 | `MAX_RETRIES`   | `3`         | Attempts before a solve fails.                                       |
 | `SOLVE_TIMEOUT` | `30`        | Per-attempt timeout in seconds.                                      |
 | `USER_AGENT`    | *(default)* | Override the browser UA.                                             |
@@ -212,7 +212,7 @@ curl -s -X POST http://127.0.0.1:8000/solve \
 
 ### `POST /challenge`
 
-Clear a Cloudflare managed challenge (or interstitial) and return reusable session material. A clean residential/sticky exit IP is strongly recommended: `cf_clearance` is bound to exit IP + User-Agent + Client Hints. The endpoint uses a persistent browser context per `proxy + userAgent` and caches clearance by host.
+Clear a Cloudflare managed challenge (or interstitial) and return reusable session material. `cf_clearance` is bound to exit IP + User-Agent + Client Hints, so the session must reuse the same egress and browser identity. Direct VPS/datacenter egress works in native headful Chrome under Xvfb (`HEADLESS=false`); a residential proxy is optional, not required. The endpoint uses a persistent browser context per `proxy + userAgent` and caches clearance by host, and waits for the shared session lock for at most the request `timeout` (`challenge_queue_timeout` if exhausted).
 
 ```bash
 curl -s -X POST http://127.0.0.1:8000/challenge \
@@ -231,7 +231,7 @@ Response fields:
 | `userAgent`, `clientHints` | Exact UA and `sec-ch-ua*` headers from the cleared browser. |
 | `proxy` | Sticky proxy used for this session. |
 | `finalUrl`, `html`, `httpStatus`, `cfMitigated`, `title` | Final app document state. |
-| `error`, `detail` | Structured failure reason (`proxy_exit_error`, `cf_block_page`, `missing_clearance`, `challenge_clearance_loop`, `challenge_timeout`). |
+| `error`, `detail` | Structured failure reason (`proxy_exit_error`, `cf_block_page`, `missing_clearance`, `challenge_clearance_loop`, `challenge_timeout`, `challenge_queue_timeout`). |
 | `elapsedMs`, `cached`, `clicks`, `loops` | Timing and interaction stats. |
 
 ### `POST /workink`
@@ -244,7 +244,7 @@ curl -s -X POST http://127.0.0.1:8000/workink \
   -d '{"url":"https://work.ink/27Tm/files","timeout":90,"proxy":"http://user:pass@residential:port"}' | jq
 ```
 
-The response includes all `/challenge` session material plus `destination`, `verdict`, `ws` (event types, gates, `s_lkif`), `dataRequests`, and `challengeElapsedMs`.
+The response includes all `/challenge` session material plus `destination`, `verdict`, `ws` (event types, gates, `s_lkif`), `dataRequests`, and `challengeElapsedMs`. The driver dismisses the GDPR consent banner and clicks the real access button. Work.ink links that disable Easy Mode and have no valid customer session fail fast with `workink_auth_required` instead of hanging until timeout; pass an optional `customerToken` in the request body to inject a premium session token into `localStorage` before driving the page. Direct VPS egress works with `HEADLESS=false`; residential proxies remain optional.
 
 ### `GET /health`
 

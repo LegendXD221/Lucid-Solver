@@ -54,9 +54,24 @@ if [[ -f lucid_proxy.py ]]; then
 fi
 
 echo "lucid-solver: starting uvicorn host=${HOST} port=${PORT} workers=${WORKERS}"
-exec python -m uvicorn solver.api:app \
-  --host "${HOST}" \
-  --port "${PORT}" \
-  --workers "${WORKERS}" \
-  --log-level "${LOG_LEVEL}" \
-  --no-access-log
+CMD=(python -m uvicorn solver.api:app
+  --host "${HOST}"
+  --port "${PORT}"
+  --workers "${WORKERS}"
+  --log-level "${LOG_LEVEL}"
+  --no-access-log)
+
+case "${HEADLESS,,}" in
+  false|0|no|off)
+    if [[ -z "${DISPLAY:-}" ]]; then
+      if command -v xvfb-run >/dev/null 2>&1; then
+        echo "lucid-solver: HEADLESS=false with no DISPLAY, launching under xvfb-run"
+        exec xvfb-run -a -s "-screen 0 1366x768x24 -nolisten tcp" "${CMD[@]}"
+      fi
+      echo "lucid-solver: HEADLESS=false needs DISPLAY or xvfb-run (install xvfb)" >&2
+      exit 1
+    fi
+    ;;
+esac
+
+exec "${CMD[@]}"
