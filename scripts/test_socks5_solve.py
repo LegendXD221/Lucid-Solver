@@ -1,4 +1,4 @@
-import time, random
+import os, time, random
 from patchright.sync_api import sync_playwright
 
 URL = "https://www.crunchbase.com/login/"
@@ -10,7 +10,11 @@ HTML = (
     '<div class="cf-turnstile" data-sitekey="' + SK + '"></div>'
     '</body></html>'
 )
-PROXY = {"server": "socks5://p.webshare.io:1080", "username": "slwrayne-rotate", "password": "0aotsm8crk2h"}
+PROXY = {
+    "server": os.getenv("WEBSHARE_PROXY_SERVER", "socks5://p.webshare.io:1080"),
+    "username": os.getenv("WEBSHARE_PROXY_USER", ""),
+    "password": os.getenv("WEBSHARE_PROXY_PASS", ""),
+}
 
 with sync_playwright() as p:
     b = p.chromium.launch(headless=True, channel="chrome", args=[

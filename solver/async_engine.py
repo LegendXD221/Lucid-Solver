@@ -15,6 +15,7 @@ Key optimizations:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -25,7 +26,7 @@ import socket
 import tempfile
 import time
 from typing import Any, Dict, Optional, Tuple
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 from patchright.async_api import (
     Browser,
@@ -37,6 +38,17 @@ from patchright.async_api import (
 
 from solver.browser import BrowserLauncher, _lookup_proxy_geo
 from solver.cache import TokenCache
+from solver.cloudflare import (
+    PageTracker,
+    WorkInkSession,
+    cf_clearance_value,
+    clear_cloudflare_challenge,
+    client_hints,
+    cookie_objects,
+    cookie_strings,
+    drive_workink,
+    redact_proxy,
+)
 from solver.constants import DEFAULT_UA, WIDGET_TYPES
 from solver.hcaptcha import render_hcaptcha_html
 from solver.html_builder import build_config, render_html
@@ -202,6 +214,14 @@ class AsyncEngine:
         self._dedup_hits = 0
         self._active = 0
         self._last_mem_check = 0.0
+        # Cloudflare challenge / work.ink persistent contexts, keyed proxy + UA.
+        self._challenge_sessions: Dict[str, Dict[str, Any]] = {}
+        self._challenge_sessions_lock = asyncio.Lock()
+        self._challenge_cache: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._challenge_max_sessions = max(1, int(os.getenv("CHALLENGE_MAX_SESSIONS", "6")))
+        self._challenge_state_dir = os.getenv(
+            "CHALLENGE_STATE_DIR", os.path.join(tempfile.gettempdir(), "lucid-challenge-state")
+        )
 
     # ─── Lifecycle ─────────────────────────────────────────────────────────
     async def start(self) -> None:
@@ -229,6 +249,7 @@ class AsyncEngine:
 
     async def stop(self) -> None:
         self._started = False
+        await self._drop_challenge_sessions()
         for slot in self._slots:
             try:
                 await slot.ctx.close()
@@ -380,6 +401,7 @@ class AsyncEngine:
             if self._browser is not None and self._browser.is_connected():
                 return
             logger.warning("engine_rebuild browser crashed")
+            await self._drop_challenge_sessions()
             for slot in self._slots:
                 try:
                     await slot.ctx.close()
@@ -840,96 +862,436 @@ class AsyncEngine:
         return None
 
     # ─── Cloudflare managed challenge (cf_clearance cookie) ────────────────
+    async def _drop_challenge_sessions(self) -> None:
+        try:
+            async with self._challenge_sessions_lock:
+                sessions = list(self._challenge_sessions.values())
+                self._challenge_sessions.clear()
+        except Exception:
+            sessions = []
+        for sess in sessions:
+            try:
+                await sess["ctx"].close()
+            except Exception:
+                pass
+
+    async def _evict_challenge_session_locked(self) -> None:
+        while len(self._challenge_sessions) >= self._challenge_max_sessions:
+            candidates = [
+                s for s in self._challenge_sessions.values()
+                if not s["lock"].locked()
+            ]
+            if not candidates:
+                return
+            victim = min(candidates, key=lambda s: s["last_used"])
+            key = victim["key"]
+            self._challenge_sessions.pop(key, None)
+            try:
+                await victim["ctx"].close()
+            except Exception:
+                pass
+
+    async def _get_challenge_session(self, proxy: Optional[str]) -> Dict[str, Any]:
+        key = f"{proxy or 'direct'}|{self._ua}"
+        async with self._challenge_sessions_lock:
+            sess = self._challenge_sessions.get(key)
+            if sess is not None:
+                try:
+                    _ = sess["ctx"].pages
+                    sess["last_used"] = time.monotonic()
+                    return sess
+                except Exception:
+                    self._challenge_sessions.pop(key, None)
+        if self._browser is None or not self._browser.is_connected():
+            await self._rebuild()
+        async with self._challenge_sessions_lock:
+            sess = self._challenge_sessions.get(key)
+            if sess is not None:
+                sess["last_used"] = time.monotonic()
+                return sess
+            await self._evict_challenge_session_locked()
+            if self._browser is None or not self._browser.is_connected():
+                raise RuntimeError("browser_disconnected")
+            # Keep UA + client hints identical to the warm contexts; native
+            # headless Chrome advertises HeadlessChrome in its UA string.
+            opts = await self._ctx_options(proxy)
+            digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:20]
+            state_path = os.path.join(self._challenge_state_dir, f"{digest}.json")
+            if os.path.isfile(state_path):
+                opts["storage_state"] = state_path
+            try:
+                ctx = await self._browser.new_context(**opts)
+            except Exception:
+                opts.pop("storage_state", None)
+                ctx = await self._browser.new_context(**opts)
+            sess = {
+                "key": key,
+                "ctx": ctx,
+                "lock": asyncio.Lock(),
+                "last_used": time.monotonic(),
+                "state_path": state_path,
+            }
+            self._challenge_sessions[key] = sess
+            return sess
+
+    async def _save_challenge_state(self, sess: Dict[str, Any]) -> None:
+        try:
+            os.makedirs(self._challenge_state_dir, exist_ok=True)
+            path = sess["state_path"]
+            await sess["ctx"].storage_state(path=path)
+            try:
+                os.chmod(path, 0o600)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def _cached_clearance(self, sess: Dict[str, Any], host: str) -> Optional[list]:
+        key = (sess["key"], (host or "").lower())
+        rec = self._challenge_cache.get(key)
+        if rec and float(rec.get("expires", 0)) > time.time():
+            return rec.get("cookies")
+        if rec:
+            self._challenge_cache.pop(key, None)
+        return None
+
+    def _remember_clearance(self, sess: Dict[str, Any], cookies: list, host: str) -> None:
+        host = (host or "").lower()
+        clearance = cf_clearance_value(cookies, host)
+        if not clearance:
+            return
+        expiry = time.time() + 1800.0
+        for c in cookies:
+            if c.get("name") == "cf_clearance":
+                try:
+                    exp = float(c.get("expires") or 0)
+                except Exception:
+                    exp = 0
+                if exp > time.time():
+                    expiry = exp
+                break
+        self._challenge_cache[(sess["key"], host)] = {
+            "expires": expiry,
+            "cookies": list(cookies),
+        }
+
+    async def _read_browser_identity(self, page: Any) -> Tuple[str, Dict[str, str]]:
+        ua = self._ua
+        meta = dict(self._meta)
+        js = """async () => {
+            const d = navigator.userAgentData;
+            const out = { ua: navigator.userAgent };
+            if (d) {
+                out.brands = d.brands; out.mobile = d.mobile; out.platform = d.platform;
+                try {
+                    const h = await d.getHighEntropyValues([
+                        "architecture", "bitness", "brands", "fullVersionList",
+                        "mobile", "model", "platform", "platformVersion",
+                        "uaFullVersion", "fullVersion", "wow64"
+                    ]);
+                    Object.assign(out, h);
+                } catch (e) {}
+            }
+            return out;
+        }"""
+        try:
+            data = await page.evaluate(js)
+        except Exception:
+            data = None
+        if isinstance(data, dict):
+            if isinstance(data.get("ua"), str) and data["ua"]:
+                ua = data["ua"]
+            for field in (
+                "brands", "fullVersionList", "platformVersion", "architecture",
+                "bitness", "model", "mobile", "fullVersion", "platform",
+            ):
+                if field in data and data[field] not in (None, "", []):
+                    meta[field] = data[field]
+        return ua, client_hints(meta)
+
+    async def _session_material(
+        self, page: Any, ctx: BrowserContext, target_url: str,
+        proxy: Optional[str], elapsed_ms: int, cached: bool,
+    ) -> Dict[str, Any]:
+        cookies = await ctx.cookies()
+        host = urlparse(target_url).hostname or ""
+        ua, hints = await self._read_browser_identity(page)
+        return {
+            "cookies": cookie_strings(cookies, host),
+            "cookieObjects": cookie_objects(cookies),
+            "cf_clearance": cf_clearance_value(cookies, host),
+            "userAgent": ua,
+            "clientHints": hints,
+            "proxy": proxy,
+            "cached": cached,
+            "elapsedMs": elapsed_ms,
+            "elapsed_ms": elapsed_ms,
+        }
+
     async def challenge(self, url: str, proxy: Optional[str] = None,
                         timeout: float = 30) -> Dict[str, Any]:
         if not self._started:
             await self.start()
-        assert self._free is not None
         started = time.monotonic()
+        host = urlparse(url).hostname or ""
         try:
-            slot = await asyncio.wait_for(self._free.get(), timeout=self.queue_timeout)
-        except asyncio.TimeoutError:
-            return {"status": "failed", "error": "queue_timeout",
-                    "elapsed_ms": int((time.monotonic() - started) * 1000)}
+            sess = await self._get_challenge_session(proxy)
+        except Exception as exc:
+            return {
+                "ok": False, "status": "failed", "error": "session_init_failed",
+                "detail": redact_proxy(str(exc), proxy)[:240],
+                "url": url, "finalUrl": url, "cookies": [], "cookieObjects": [],
+                "cf_clearance": "", "userAgent": self._ua,
+                "clientHints": client_hints(self._meta), "proxy": proxy,
+                "html": "", "elapsedMs": int((time.monotonic() - started) * 1000),
+                "elapsed_ms": int((time.monotonic() - started) * 1000),
+            }
         self._active += 1
-        ephemeral: Optional[BrowserContext] = None
         try:
-            if proxy:
-                ctx, page = await self._open_context(proxy)
-                ephemeral = ctx
-            else:
-                page = slot.page
-            try:
-                try:
-                    await page.goto(url, timeout=10000, wait_until="commit")
-                except Exception:
-                    pass
-                deadline = time.monotonic() + timeout
-                while time.monotonic() < deadline:
-                    await asyncio.sleep(0.2)
-                    cookies = await page.context.cookies()
-                    has_clearance = any(
-                        c.get("name") == "cf_clearance"
-                        and len(c.get("value", "")) > 20
-                        for c in cookies
-                    )
+            async with sess["lock"]:
+                ctx = sess["ctx"]
+                cached_cookies = self._cached_clearance(sess, host)
+                if cached_cookies:
                     try:
-                        title = await page.title()
-                    except Exception:
-                        title = ""
-                    low = title.lower()
-                    is_challenge = any(
-                        x in low for x in (
-                            "just a moment", "checking your browser",
-                            "attention required",
-                        )
-                    )
-                    if has_clearance or (title and not is_challenge):
-                        elapsed_ms = int((time.monotonic() - started) * 1000)
-                        all_cookies = [
-                            {
-                                "name": c["name"],
-                                "value": c["value"],
-                                "domain": c.get("domain", ""),
-                                "path": c.get("path", "/"),
-                            }
-                            for c in cookies
-                        ]
-                        cf_clearance = next(
-                            (c["value"] for c in cookies if c.get("name") == "cf_clearance"),
-                            "",
-                        )
-                        try:
-                            final_url = page.url
-                        except Exception:
-                            final_url = url
-                        logger.info(
-                            "challenge_success elapsed_ms=%d title=%s",
-                            elapsed_ms, title[:30],
-                        )
-                        return {
-                            "status": "success",
-                            "url": final_url,
-                            "title": title,
-                            "cookies": all_cookies,
-                            "cf_clearance": cf_clearance,
-                            "elapsed_ms": elapsed_ms,
-                        }
-                return {
-                    "status": "failed", "error": "challenge_timeout",
-                    "url": url,
-                    "elapsed_ms": int((time.monotonic() - started) * 1000),
-                }
-            finally:
-                if ephemeral is not None:
-                    try:
-                        await ephemeral.close()
+                        await ctx.add_cookies(cached_cookies)
                     except Exception:
                         pass
+                try:
+                    pre_cookies = await ctx.cookies()
+                    pre_clear = bool(cf_clearance_value(pre_cookies, host))
+                except Exception:
+                    pre_clear = False
+                cached_hit = bool(cached_cookies) or pre_clear
+                page = None
+                tracker = PageTracker(url)
+                try:
+                    page = await ctx.new_page()
+                    await self._apply_ua_override(ctx, page)
+                    tracker.attach(page)
+                    ch = await clear_cloudflare_challenge(
+                        page, url, max(1.0, float(timeout)), tracker,
+                        cached_cookies=cached_cookies,
+                    )
+                    cookies = await ctx.cookies()
+                    clearance = cf_clearance_value(cookies, host)
+                    saw_challenge = any(
+                        str(d.get("cf_mitigated") or "").lower() == "challenge"
+                        or int(d.get("status") or 0) in (403, 503)
+                        for d in tracker.doc_responses
+                    )
+                    cleared = bool(ch.get("cleared"))
+                    error = ch.get("error") or ""
+                    detail = ch.get("detail") or ""
+                    if cleared and saw_challenge and not clearance:
+                        cleared = False
+                        error = "missing_clearance"
+                        detail = (
+                            f"page returned HTTP {ch.get('http_status')} but "
+                            "cf_clearance cookie is absent"
+                        )
+                    if cleared and clearance:
+                        self._remember_clearance(sess, cookies, host)
+                        await self._save_challenge_state(sess)
+                    elapsed_ms = int((time.monotonic() - started) * 1000)
+                    if page is not None:
+                        material = await self._session_material(
+                            page, ctx, ch.get("final_url") or url, proxy,
+                            elapsed_ms, cached_hit,
+                        )
+                    else:
+                        material = {
+                            "cookies": cookie_strings(cookies, host),
+                            "cookieObjects": cookie_objects(cookies),
+                            "cf_clearance": clearance,
+                            "userAgent": self._ua,
+                            "clientHints": client_hints(self._meta),
+                            "proxy": proxy, "cached": cached_hit,
+                            "elapsedMs": elapsed_ms, "elapsed_ms": elapsed_ms,
+                        }
+                    final_url = ch.get("final_url") or url
+                    payload: Dict[str, Any] = {
+                        "ok": cleared,
+                        "status": "success" if cleared else "failed",
+                        "error": None if cleared else (error or "challenge_failed"),
+                        "detail": detail,
+                        "url": final_url,
+                        "finalUrl": final_url,
+                        "title": ch.get("title", ""),
+                        "html": ch.get("html", ""),
+                        "httpStatus": ch.get("http_status", 0),
+                        "cfMitigated": ch.get("cf_mitigated", ""),
+                        "clicks": ch.get("clicks", 0),
+                        "loops": ch.get("loops", 0),
+                        "netErrors": tracker.errors[:10],
+                        "widget_type": "cloudflare",
+                    }
+                    payload.update(material)
+                    if cleared:
+                        logger.info(
+                            "challenge_success host=%s elapsed_ms=%d cached=%s clicks=%d",
+                            host, elapsed_ms, cached_hit, ch.get("clicks", 0),
+                        )
+                    else:
+                        logger.warning(
+                            "challenge_failed host=%s error=%s detail=%s",
+                            host, error, redact_proxy(detail, proxy)[:240],
+                        )
+                    return payload
+                finally:
+                    if page is not None:
+                        tracker.detach(page)
+                        try:
+                            await page.close()
+                        except Exception:
+                            pass
         finally:
             self._active -= 1
-            assert self._free is not None
-            self._free.put_nowait(slot)
+
+    async def workink(self, url: str, proxy: Optional[str] = None,
+                      timeout: float = 90) -> Dict[str, Any]:
+        """Clear Cloudflare, then drive work.ink's own protocol to s_lkds.url."""
+        if not self._started:
+            await self.start()
+        started = time.monotonic()
+        host = urlparse(url).hostname or ""
+        timeout = max(5.0, float(timeout or 90))
+        try:
+            sess = await self._get_challenge_session(proxy)
+        except Exception as exc:
+            return {
+                "ok": False, "status": "failed", "error": "session_init_failed",
+                "detail": redact_proxy(str(exc), proxy)[:240],
+                "url": url, "finalUrl": url, "destination": None,
+                "verdict": {"unlocked": False, "destination": None,
+                            "reason": "session_init_failed"},
+                "cookies": [], "cookieObjects": [], "cf_clearance": "",
+                "userAgent": self._ua, "clientHints": client_hints(self._meta),
+                "proxy": proxy, "html": "",
+                "elapsedMs": int((time.monotonic() - started) * 1000),
+                "elapsed_ms": int((time.monotonic() - started) * 1000),
+            }
+        self._active += 1
+        try:
+            async with sess["lock"]:
+                ctx = sess["ctx"]
+                cached_cookies = self._cached_clearance(sess, host)
+                if cached_cookies:
+                    try:
+                        await ctx.add_cookies(cached_cookies)
+                    except Exception:
+                        pass
+                try:
+                    pre_cookies = await ctx.cookies()
+                    pre_clear = bool(cf_clearance_value(pre_cookies, host))
+                except Exception:
+                    pre_clear = False
+                cached_hit = bool(cached_cookies) or pre_clear
+                page = None
+                tracker = PageTracker(url)
+                ws_session = WorkInkSession()
+                try:
+                    page = await ctx.new_page()
+                    await self._apply_ua_override(ctx, page)
+                    tracker.attach(page)
+                    ws_session.attach(page)
+                    challenge_budget = min(timeout, 45.0)
+                    ch = await clear_cloudflare_challenge(
+                        page, url, challenge_budget, tracker,
+                        cached_cookies=cached_cookies,
+                    )
+                    cookies = await ctx.cookies()
+                    clearance = cf_clearance_value(cookies, host)
+                    saw_challenge = any(
+                        str(d.get("cf_mitigated") or "").lower() == "challenge"
+                        or int(d.get("status") or 0) in (403, 503)
+                        for d in tracker.doc_responses
+                    )
+                    cleared = bool(ch.get("cleared"))
+                    error = ch.get("error") or ""
+                    detail = ch.get("detail") or ""
+                    if cleared and saw_challenge and not clearance:
+                        cleared = False
+                        error = "missing_clearance"
+                        detail = (
+                            f"page returned HTTP {ch.get('http_status')} but "
+                            "cf_clearance cookie is absent"
+                        )
+                    if cleared and clearance:
+                        self._remember_clearance(sess, cookies, host)
+                        await self._save_challenge_state(sess)
+                    app_html = ch.get("html", "")
+                    final_url = ch.get("final_url") or url
+                    drive: Dict[str, Any] = {}
+                    elapsed_challenge_ms = int((time.monotonic() - started) * 1000)
+                    if cleared:
+                        remaining = max(10.0, timeout - (time.monotonic() - started))
+                        drive = await drive_workink(
+                            page, remaining, tracker, ws_session,
+                        )
+                        app_html = drive.get("html") or app_html
+                        final_url = drive.get("final_url") or final_url
+                    cookies = await ctx.cookies()
+                    elapsed_ms = int((time.monotonic() - started) * 1000)
+                    material = await self._session_material(
+                        page, ctx, final_url or url, proxy, elapsed_ms, cached_hit,
+                    )
+                    destination = drive.get("destination")
+                    ok = bool(cleared and destination)
+                    if not cleared:
+                        reason = error or "challenge_failed"
+                    elif not destination:
+                        reason = drive.get("error") or "workink_timeout"
+                    else:
+                        reason = "unlocked"
+                    payload: Dict[str, Any] = {
+                        "ok": ok,
+                        "status": "success" if ok else "failed",
+                        "error": None if ok else reason,
+                        "detail": detail if not cleared else "",
+                        "url": final_url or url,
+                        "finalUrl": final_url or url,
+                        "title": ch.get("title", ""),
+                        "html": app_html,
+                        "httpStatus": ch.get("http_status", 0),
+                        "cfMitigated": ch.get("cf_mitigated", ""),
+                        "destination": destination,
+                        "verdict": {
+                            "unlocked": ok,
+                            "destination": destination,
+                            "reason": reason,
+                            "gates": ws_session.gates[:40],
+                        },
+                        "ws": drive.get("ws") or ws_session.summary(),
+                        "clicks": int(ch.get("clicks", 0)) + int(drive.get("clicks", 0)),
+                        "dataRequests": [
+                            item.get("url", "") for item in tracker.data_json[-8:]
+                        ],
+                        "netErrors": tracker.errors[:10],
+                        "challengeElapsedMs": elapsed_challenge_ms,
+                        "widget_type": "workink",
+                    }
+                    payload.update(material)
+                    if ok:
+                        logger.info(
+                            "workink_success host=%s elapsed_ms=%d destination=%s",
+                            host, elapsed_ms, str(destination)[:120],
+                        )
+                    else:
+                        logger.warning(
+                            "workink_failed host=%s reason=%s detail=%s elapsed_ms=%d",
+                            host, reason, redact_proxy(detail, proxy)[:200], elapsed_ms,
+                        )
+                    return payload
+                finally:
+                    if page is not None:
+                        ws_session.detach(page)
+                        tracker.detach(page)
+                        try:
+                            await page.close()
+                        except Exception:
+                            pass
+        finally:
+            self._active -= 1
 
     # ─── hCaptcha ──────────────────────────────────────────────────────────
     async def hsolve(self, url: str, sitekey: str, proxy: Optional[str] = None,
@@ -1197,4 +1559,6 @@ class AsyncEngine:
             "cfsolve_enabled": self.cfsolve_enabled,
             "cfsolve_ok": self._cfsolve_ok,
             "cfsolve_fail": self._cfsolve_fail,
+            "challenge_sessions": len(self._challenge_sessions),
+            "challenge_cached": len(self._challenge_cache),
         }

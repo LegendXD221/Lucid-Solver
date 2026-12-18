@@ -1,7 +1,12 @@
+import os
 import time
 from patchright.sync_api import sync_playwright
 
-PROXY = {"server": "http://p.webshare.io:80", "username": "slwrayne-rotate", "password": "0aotsm8crk2h"}
+PROXY = {
+    "server": os.getenv("WEBSHARE_PROXY_SERVER", "http://p.webshare.io:80"),
+    "username": os.getenv("WEBSHARE_PROXY_USER", ""),
+    "password": os.getenv("WEBSHARE_PROXY_PASS", ""),
+}
 
 with sync_playwright() as p:
     b = p.chromium.launch(headless=True, channel="chrome", args=["--no-sandbox"])

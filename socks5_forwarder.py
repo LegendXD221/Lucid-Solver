@@ -12,6 +12,7 @@ Usage:
   python3 socks5_forwarder.py &
   # Then use socks5://127.0.0.1:10800 as the proxy in Playwright
 """
+import os
 import socket
 import struct
 import select
@@ -20,10 +21,10 @@ import signal
 import sys
 
 # Upstream SOCKS5 proxy with auth
-UPSTREAM_HOST = "p.webshare.io"
-UPSTREAM_PORT = 1080
-UPSTREAM_USER = "slwrayne-rotate"
-UPSTREAM_PASS = "0aotsm8crk2h"
+UPSTREAM_HOST = os.getenv("WEBSHARE_PROXY_HOST", "p.webshare.io")
+UPSTREAM_PORT = int(os.getenv("WEBSHARE_PROXY_PORT", "1080"))
+UPSTREAM_USER = os.getenv("WEBSHARE_PROXY_USER", "")
+UPSTREAM_PASS = os.getenv("WEBSHARE_PROXY_PASS", "")
 
 # Local listener (no auth)
 LOCAL_HOST = "127.0.0.1"

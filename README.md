@@ -119,6 +119,8 @@ uvicorn solver.api:app --host 0.0.0.0 --port 8000 --workers 4
 | `BROWSER_PATH`  | *(auto)*    | Explicit path to a browser binary.                                   |
 | `PROXY_LIST`    | *(empty)*   | Comma-separated proxies.                                             |
 | `PROXIES_FILE`  | `proxies.txt` | Fallback proxy file.                                               |
+| `CHALLENGE_MAX_SESSIONS` | `6` | Cap on persistent Cloudflare challenge contexts (proxy + UA).     |
+| `CHALLENGE_STATE_DIR`    | `/tmp/lucid-challenge-state` | Cookie/storage-state cache for challenge sessions.     |
 
 ---
 
@@ -207,6 +209,42 @@ curl -s -X POST http://127.0.0.1:8000/solve \
   -H 'X-API-Key: secret' \
   -d '{"url":"https://example.com","sitekey":"0x4AAAAAAA...","proxy":"socks5://10.0.0.2:1080"}' | jq
 ```
+
+### `POST /challenge`
+
+Clear a Cloudflare managed challenge (or interstitial) and return reusable session material. A clean residential/sticky exit IP is strongly recommended: `cf_clearance` is bound to exit IP + User-Agent + Client Hints. The endpoint uses a persistent browser context per `proxy + userAgent` and caches clearance by host.
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/challenge \
+  -H 'Content-Type: application/json' \
+  -d '{"url":"https://work.ink/27Tm/files","timeout":45,"proxy":"http://user:pass@residential:port"}' | jq
+```
+
+Response fields:
+
+| Field | Description |
+|---|---|
+| `ok` / `status` | Boolean success and `success` / `failed` status. |
+| `cookies` | `name=value` strings for the target host (`cf_clearance`, `__cf_bm`, ...). |
+| `cookieObjects` | Full cookie records with domain/path/flags/expiry. |
+| `cf_clearance` | Convenience copy of the clearance value. |
+| `userAgent`, `clientHints` | Exact UA and `sec-ch-ua*` headers from the cleared browser. |
+| `proxy` | Sticky proxy used for this session. |
+| `finalUrl`, `html`, `httpStatus`, `cfMitigated`, `title` | Final app document state. |
+| `error`, `detail` | Structured failure reason (`proxy_exit_error`, `cf_block_page`, `missing_clearance`, `challenge_clearance_loop`, `challenge_timeout`). |
+| `elapsedMs`, `cached`, `clicks`, `loops` | Timing and interaction stats. |
+
+### `POST /workink`
+
+Clear Cloudflare on a `work.ink/<id>/<slug>` link, then let the page's own `mcl.js` / WebSocket protocol run. The driver observes and decrypts `wss://work.ink/_api/v2/ws` frames at the Playwright protocol layer, clicks the real access button through CDP even when work.ink patches `document.querySelectorAll`, clicks Turnstile checkboxes like a person, and returns when `s_lkds.url` lands.
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/workink \
+  -H 'Content-Type: application/json' \
+  -d '{"url":"https://work.ink/27Tm/files","timeout":90,"proxy":"http://user:pass@residential:port"}' | jq
+```
+
+The response includes all `/challenge` session material plus `destination`, `verdict`, `ws` (event types, gates, `s_lkif`), `dataRequests`, and `challengeElapsedMs`.
 
 ### `GET /health`
 

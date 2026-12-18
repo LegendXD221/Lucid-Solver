@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """SSH into the Altare VPS and set up everything from scratch."""
+import os
 import paramiko
 import time
 import sys
 
-HOST = "nl-ams04.altare.global"
-PORT = 25130
-USER = "root"
-PASS = "pulkit123456461"
-TUNNEL_TOKEN = "eyJhIjoiOWNkNGU5MWI0OGU4NmEzZWIzZWMzNjFiNDFlZTI1YWQiLCJ0IjoiZjVkZmU3ZjUtMjM4OC00OTZmLThlM2MtZTRjNTQyZGIwMGMyIiwicyI6IllqazFNRE5sTmprdFptUmlaQzAwWkdJNUxXSTVZelV0TTJRNVlUSm1Oalk1WldVeSJ9"
+HOST = os.getenv("VPS_HOST", "")
+PORT = int(os.getenv("VPS_PORT", "22"))
+USER = os.getenv("VPS_USER", "root")
+PASS = os.getenv("VPS_PASS", "")
+TUNNEL_TOKEN = os.getenv("TUNNEL_TOKEN", "")
 
 def run(client, cmd, timeout=120, quiet=False):
     """Run a command and return stdout."""

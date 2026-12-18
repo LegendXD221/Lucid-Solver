@@ -312,6 +312,24 @@ class ChallengeRequest(BaseModel):
     url: str = Field(..., description="Target URL behind a Cloudflare managed challenge.")
     proxy: Optional[str] = Field(None, description="Per-request proxy override.")
     timeout: Optional[int] = Field(30, description="Challenge timeout in seconds.")
+    use_pool_proxy: bool = Field(False, description="Rotate a proxy from PROXY_LIST when proxy is unset.")
+
+
+class WorkInkRequest(BaseModel):
+    url: str = Field(..., description="work.ink link URL (https://work.ink/<id>/<slug>).")
+    proxy: Optional[str] = Field(None, description="Per-request sticky proxy override.")
+    timeout: Optional[int] = Field(90, description="Total challenge + unlock timeout in seconds.")
+    use_pool_proxy: bool = Field(False, description="Rotate a proxy from PROXY_LIST when proxy is unset.")
+
+    @field_validator("url")
+    @classmethod
+    def _v_url(cls, v: str) -> str:
+        v = (v or "").strip()
+        if not v:
+            raise ValueError("url is required")
+        if not v.startswith(("http://", "https://")):
+            raise ValueError("url must start with http:// or https://")
+        return v
 
 
 class BatchTask(BaseModel):
@@ -477,12 +495,32 @@ def create_app() -> FastAPI:
 
     @app.post("/challenge", tags=["solver"], dependencies=[Depends(_verify_api_key)])
     async def challenge(req: 'ChallengeRequest') -> JSONResponse:
-        """Bypass a Cloudflare managed challenge page."""
+        """Bypass a Cloudflare managed challenge and return full session material."""
+        proxy = req.proxy
+        if not proxy and req.use_pool_proxy:
+            proxy = proxy_manager.rotate()
+            if proxy is None:
+                logger.warning("pool_proxy_requested_but_empty")
         result = await engine.challenge(
-            url=req.url, proxy=req.proxy, timeout=req.timeout or 30,
+            url=req.url, proxy=proxy, timeout=req.timeout or 30,
         )
         metrics.record(result)
-        code = 200 if result.get("status") == "success" else 502
+        code = 200 if result.get("ok") else 502
+        return JSONResponse(status_code=code, content=result)
+
+    @app.post("/workink", tags=["solver"], dependencies=[Depends(_verify_api_key)])
+    async def workink(req: 'WorkInkRequest') -> JSONResponse:
+        """Clear Cloudflare then drive work.ink until s_lkds.url lands."""
+        proxy = req.proxy
+        if not proxy and req.use_pool_proxy:
+            proxy = proxy_manager.rotate()
+            if proxy is None:
+                logger.warning("pool_proxy_requested_but_empty")
+        result = await engine.workink(
+            url=req.url, proxy=proxy, timeout=req.timeout or 90,
+        )
+        metrics.record(result)
+        code = 200 if result.get("ok") else 502
         return JSONResponse(status_code=code, content=result)
 
     @app.post("/hsolve", tags=["solver"], dependencies=[Depends(_verify_api_key)])
