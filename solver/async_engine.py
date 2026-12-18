@@ -334,13 +334,14 @@ class AsyncEngine:
         await self._apply_ua_override(ctx, page)
         return ctx, page
 
-    async def _apply_ua_override(self, ctx: BrowserContext, page: Page) -> None:
+    async def _apply_ua_override(self, ctx: BrowserContext, page: Page,
+                                 locale: str = "en-US") -> None:
         cdp = None
         try:
             cdp = await ctx.new_cdp_session(page)
             await cdp.send("Emulation.setUserAgentOverride", {
                 "userAgent": self._ua,
-                "acceptLanguage": "en-US",
+                "acceptLanguage": locale or "en-US",
                 "platform": "Linux x86_64",
                 "userAgentMetadata": self._meta,
             })
@@ -930,6 +931,7 @@ class AsyncEngine:
                 "lock": asyncio.Lock(),
                 "last_used": time.monotonic(),
                 "state_path": state_path,
+                "locale": opts.get("locale", "en-US"),
             }
             self._challenge_sessions[key] = sess
             return sess
@@ -1066,7 +1068,7 @@ class AsyncEngine:
                 tracker = PageTracker(url)
                 try:
                     page = await ctx.new_page()
-                    await self._apply_ua_override(ctx, page)
+                    await self._apply_ua_override(ctx, page, sess.get("locale", "en-US"))
                     tracker.attach(page)
                     ch = await clear_cloudflare_challenge(
                         page, url, max(1.0, float(timeout)), tracker,
@@ -1191,7 +1193,7 @@ class AsyncEngine:
                 ws_session = WorkInkSession()
                 try:
                     page = await ctx.new_page()
-                    await self._apply_ua_override(ctx, page)
+                    await self._apply_ua_override(ctx, page, sess.get("locale", "en-US"))
                     tracker.attach(page)
                     ws_session.attach(page)
                     challenge_budget = min(timeout, 45.0)
