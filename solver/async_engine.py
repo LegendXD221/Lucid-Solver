@@ -294,6 +294,11 @@ class AsyncEngine:
             "--disable-dev-shm-usage",
             "--window-size=1280,800",
             "--disable-blink-features=AutomationControlled",
+            # Xvfb has no GPU; without software WebGL the canvas is unavailable
+            # and Turnstile's managed challenge never turns green.
+            "--enable-unsafe-swiftshader",
+            "--use-gl=angle",
+            "--use-angle=swiftshader",
         ]
         extra = os.getenv("EXTRA_ARGS", "").strip()
         if extra:
