@@ -177,6 +177,41 @@ metrics = _Metrics()
 proxy_manager = ProxyManager()
 engine = AsyncEngine()
 
+_POOL_PROXY_AUTO = os.getenv("PROXY_POOL_AUTO", "true").strip().lower() in (
+    "1", "true", "yes", "on",
+)
+_PROXY_NET_HINTS = (
+    "err_proxy", "err_tunnel", "err_socks", "err_connection",
+    "err_timed_out", "err_name_not_resolved", "err_address_unreachable",
+    "proxy_connection_failed", "proxy_error", "goto_timeout",
+)
+
+
+def _choose_proxy(explicit: Optional[str], use_pool: bool) -> Optional[str]:
+    """Return explicit proxy or O(1) round-robin pick from the warm pool."""
+    if explicit:
+        return explicit
+    if not use_pool and not _POOL_PROXY_AUTO:
+        return None
+    proxy = proxy_manager.rotate()
+    if proxy is None and use_pool:
+        logger.warning("pool_proxy_requested_but_empty")
+    return proxy
+
+
+def _note_proxy_result(proxy: Optional[str], result: Dict[str, Any]) -> None:
+    if not proxy:
+        return
+    ok = result.get("status") == "success" or bool(result.get("ok"))
+    if ok:
+        proxy_manager.report_success(proxy)
+        return
+    code = str(result.get("error_code") or "")
+    err = str(result.get("error") or result.get("detail") or "")
+    haystack = f"{code} {err}".lower()
+    if any(hint in haystack for hint in _PROXY_NET_HINTS):
+        proxy_manager.report_failure(proxy, code or err[:80])
+
 
 # ---------------------------------------------------------------------------
 # Auth dependency
@@ -376,6 +411,7 @@ class HSolveRequest(BaseModel):
 
 @asynccontextmanager
 async def _lifespan(app: FastAPI):
+    proxy_manager.start()
     await engine.start()
     logger.info(
         "api_started",
@@ -383,6 +419,7 @@ async def _lifespan(app: FastAPI):
             "cfsolve_enabled": engine.cfsolve_enabled,
             "auth_enabled": _API_KEY is not None,
             "proxy_pool_size": len(proxy_manager),
+            "proxy_pool_auto": _POOL_PROXY_AUTO,
             "log_level": _LOG_LEVEL,
             "headless": os.getenv("HEADLESS", "true").lower() in ("1", "true", "yes", "on"),
             "display": os.getenv("DISPLAY", ""),
@@ -396,6 +433,7 @@ async def _lifespan(app: FastAPI):
     try:
         yield
     finally:
+        proxy_manager.stop()
         await engine.stop()
 
 
@@ -440,6 +478,7 @@ def create_app() -> FastAPI:
             "display": os.getenv("DISPLAY", ""),
             "cache": engine.cache_stats,
             "pool": engine.pool_stats,
+            "proxies": proxy_manager.stats(),
         }
 
     @app.get("/stats", response_model=StatsResponse, tags=["meta"])
@@ -469,11 +508,7 @@ def create_app() -> FastAPI:
         dependencies=[Depends(_verify_api_key)],
     )
     async def solve(req: SolveRequest) -> JSONResponse:
-        proxy = req.proxy
-        if not proxy and req.use_pool_proxy:
-            proxy = proxy_manager.rotate()
-            if proxy is None:
-                logger.warning("pool_proxy_requested_but_empty")
+        proxy = _choose_proxy(req.proxy, req.use_pool_proxy)
 
         logger.info(
             "solve_request",
@@ -522,6 +557,7 @@ def create_app() -> FastAPI:
             ).model_dump()
             metrics.record(payload)
             return JSONResponse(status_code=500, content=payload)
+        _note_proxy_result(proxy, result)
         metrics.record(result)
 
         status = result.get("status", "failed")
@@ -541,14 +577,11 @@ def create_app() -> FastAPI:
     @app.post("/challenge", tags=["solver"], dependencies=[Depends(_verify_api_key)])
     async def challenge(req: 'ChallengeRequest') -> JSONResponse:
         """Bypass a Cloudflare managed challenge and return full session material."""
-        proxy = req.proxy
-        if not proxy and req.use_pool_proxy:
-            proxy = proxy_manager.rotate()
-            if proxy is None:
-                logger.warning("pool_proxy_requested_but_empty")
+        proxy = _choose_proxy(req.proxy, req.use_pool_proxy)
         result = await engine.challenge(
             url=req.url, proxy=proxy, timeout=req.timeout or 30,
         )
+        _note_proxy_result(proxy, result)
         metrics.record(result)
         code = 200 if result.get("ok") else 502
         return JSONResponse(status_code=code, content=result)
@@ -556,15 +589,12 @@ def create_app() -> FastAPI:
     @app.post("/workink", tags=["solver"], dependencies=[Depends(_verify_api_key)])
     async def workink(req: 'WorkInkRequest') -> JSONResponse:
         """Clear Cloudflare then drive work.ink until s_lkds.url lands."""
-        proxy = req.proxy
-        if not proxy and req.use_pool_proxy:
-            proxy = proxy_manager.rotate()
-            if proxy is None:
-                logger.warning("pool_proxy_requested_but_empty")
+        proxy = _choose_proxy(req.proxy, req.use_pool_proxy)
         result = await engine.workink(
             url=req.url, proxy=proxy, timeout=req.timeout or 90,
             customer_token=req.customerToken,
         )
+        _note_proxy_result(proxy, result)
         metrics.record(result)
         code = 200 if result.get("ok") else 502
         return JSONResponse(status_code=code, content=result)
@@ -572,10 +602,12 @@ def create_app() -> FastAPI:
     @app.post("/hsolve", tags=["solver"], dependencies=[Depends(_verify_api_key)])
     async def hsolve(req: 'HSolveRequest') -> JSONResponse:
         """Solve an hCaptcha challenge."""
+        proxy = _choose_proxy(req.proxy, False)
         result = await engine.hsolve(
             url=req.url, sitekey=req.sitekey,
-            proxy=req.proxy, theme=req.theme, size=req.size,
+            proxy=proxy, theme=req.theme, size=req.size,
         )
+        _note_proxy_result(proxy, result)
         metrics.record(result)
         if result.get("status") == "success":
             return JSONResponse(status_code=200, content=result)
@@ -590,11 +622,12 @@ def create_app() -> FastAPI:
         Tasks run in parallel up to POOL_SIZE; extra tasks queue.
         """
         async def _run_one(task: BatchTask) -> Dict[str, Any]:
+            proxy = _choose_proxy(task.proxy, False)
             try:
-                return await engine.solve(
+                result = await engine.solve(
                     url=task.url,
                     sitekey=task.sitekey,
-                    proxy=task.proxy,
+                    proxy=proxy,
                     widget_type=task.widget_type,
                     action=task.action,
                     cdata=task.cdata,
@@ -602,6 +635,8 @@ def create_app() -> FastAPI:
                     size=task.size,
                     language=task.language,
                 )
+                _note_proxy_result(proxy, result)
+                return result
             except Exception as exc:
                 stack = traceback.format_exc()
                 logger.error(

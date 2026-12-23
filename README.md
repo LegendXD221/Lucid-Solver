@@ -119,8 +119,31 @@ uvicorn solver.api:app --host 0.0.0.0 --port 8000 --workers 4
 | `BROWSER_PATH`  | *(auto)*    | Explicit path to a browser binary.                                   |
 | `PROXY_LIST`    | *(empty)*   | Comma-separated proxies.                                             |
 | `PROXIES_FILE`  | `proxies.txt` | Fallback proxy file.                                               |
+| `PROXY_POOL_ENABLED` | `true` | Fetch, validate, persist and auto-prune a daily public proxy pool.  |
+| `PROXY_POOL_AUTO`    | `true` | Rotate a pool proxy per request whenever `proxy` is omitted.       |
+| `PROXY_POOL_STATE`   | `proxy_pool.json` | Validated pool state persisted across restarts.              |
+| `PROXY_SOURCES` | *(ProxMint http/https/socks5)* | Comma-separated JSON feeds returning `{"rows":[{"ip","port","protocol"}]}`. |
+| `PROXY_REFRESH_S` | `86400`   | Fetch a fresh batch interval in seconds (default daily).            |
+| `PROXY_CHECK_INTERVAL_S` | `3600` | Periodic health re-check and dead-proxy pruning.                  |
+| `PROXY_CHECK_TIMEOUT_S` | `7` | Per-proxy validation timeout in seconds.                            |
+| `PROXY_MAX_LATENCY_MS` | `10000` | Proxies slower than this are dropped.                            |
+| `PROXY_POOL_MAX` | `80`       | Cap on kept proxies (sorted by measured latency).                   |
+| `PROXY_FAIL_THRESHOLD` | `2`  | Network failures before a proxy is removed and replaced.            |
+| `PROXY_POOL_MIN` | `5`        | Trigger an early refresh when the live pool falls below this.       |
 | `CHALLENGE_MAX_SESSIONS` | `6` | Cap on persistent Cloudflare challenge contexts (proxy + UA).     |
 | `CHALLENGE_STATE_DIR`    | `/tmp/lucid-challenge-state` | Cookie/storage-state cache for challenge sessions.     |
+
+### Proxy pool behaviour
+
+When `PROXY_LIST` and `proxies.txt` are empty, the pool loads the persisted
+`proxy_pool.json` state and refreshes it from ProxMint feeds once a day in a
+background thread. Every candidate is validated concurrently through `curl`
+against `https://ipinfo.io/json`; only responsive proxies under
+`PROXY_MAX_LATENCY_MS` are kept, sorted by measured latency, with their timezone
+and locale cached in memory (no blocking geo lookup on the solve path).
+`rotate()` is a single locked index increment, and `/health` exposes live pool
+counts, protocols, countries, latency and last refresh age under `proxies`.
+Run `python -m solver.proxy --refresh` for an immediate manual refresh.
 
 ---
 
@@ -158,7 +181,7 @@ Request body:
 | `appearance`     | string | no       | Override: `always` \| `execute` \| `interaction-only`.|
 | `execution`      | string | no       | Override: `render` \| `execute`.                      |
 | `proxy`          | string | no       | Per-request proxy override.                           |
-| `use_pool_proxy` | bool   | no       | Rotate a proxy from `PROXY_LIST` when `proxy` unset.  |
+| `use_pool_proxy` | bool   | no       | Force a pool proxy even when `PROXY_POOL_AUTO=false`. |
 
 Response (`200 OK` on success, `502` on failure):
 

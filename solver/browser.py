@@ -18,7 +18,6 @@ from __future__ import annotations
 import json
 import logging
 import random
-import urllib.request
 from typing import Any, Dict, Optional
 from urllib.parse import unquote, urlparse
 
@@ -58,25 +57,23 @@ _USER_AGENT_METADATA = {
 
 
 def _lookup_proxy_geo(proxy_server: str) -> dict:
-    """Look up geographic info for a proxy IP."""
-    try:
-        ip = proxy_server.split("://")[-1].split(":")[0]
-        url = f"http://ip-api.com/json/{ip}?fields=timezone,lat,lon,countryCode"
-        req = urllib.request.Request(url, headers={"User-Agent": "curl/8.0"})
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            data = json.loads(resp.read().decode())
-            locale_map = {"US": "en-US", "GB": "en-GB", "DE": "de-DE", "FR": "fr-FR",
-                         "NL": "nl-NL", "CA": "en-CA", "AU": "en-AU", "JP": "ja-JP"}
-            locale = locale_map.get(data.get("countryCode", "US"), "en-US")
-            return {
-                "timezone": data.get("timezone", "America/New_York"),
-                "latitude": data.get("lat", 40.7128),
-                "longitude": data.get("lon", -74.0060),
-                "locale": locale,
-            }
-    except Exception:
-        return {"timezone": "America/New_York", "latitude": 40.7128,
-                "longitude": -74.0060, "locale": "en-US"}
+    """Return cached ICMP-free geo info for a proxy; never blocks on network.
+
+    Proxy pool validation populates the shared cache during background health
+    checks.  Unknown proxies fall back to a neutral US profile so request-time
+    context creation stays instant.
+    """
+    from solver.proxy import get_cached_geo
+
+    cached = get_cached_geo(proxy_server)
+    if cached:
+        return cached
+    return {
+        "timezone": "America/New_York",
+        "latitude": 40.7128,
+        "longitude": -74.0060,
+        "locale": "en-US",
+    }
 
 
 class BrowserLauncher:

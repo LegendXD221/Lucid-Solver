@@ -363,7 +363,7 @@ class AsyncEngine:
         }
         if proxy:
             p = BrowserLauncher.parse_proxy(proxy)
-            geo = await asyncio.to_thread(_lookup_proxy_geo, p["server"])
+            geo = _lookup_proxy_geo(p["server"])
             opts.update(
                 proxy=p,
                 timezone_id=geo["timezone"],
@@ -388,7 +388,7 @@ class AsyncEngine:
         }
         if proxy:
             p = BrowserLauncher.parse_proxy(proxy)
-            geo = await asyncio.to_thread(_lookup_proxy_geo, p["server"])
+            geo = _lookup_proxy_geo(p["server"])
             opts.update(
                 proxy=p,
                 timezone_id=geo["timezone"],
