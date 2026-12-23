@@ -55,7 +55,6 @@ from solver.constants import DEFAULT_UA, WIDGET_TYPES
 from solver.hcaptcha import render_hcaptcha_html
 from solver.html_builder import build_config, render_html
 from solver.models import SolveResult
-from solver.stealth import get_stealth_js
 from solver.utils import env_bool
 
 logger = logging.getLogger("solver.engine")
@@ -197,7 +196,7 @@ class AsyncEngine:
         self.headless = env_bool("HEADLESS", True)
         self.pool_size = max(1, int(os.getenv("POOL_SIZE", "3")))  # 3 for 4GB
         self.queue_timeout = float(os.getenv("QUEUE_TIMEOUT", "20"))
-        self.timeout = float(os.getenv("SOLVE_TIMEOUT", "8"))
+        self.timeout = float(os.getenv("SOLVE_TIMEOUT", "45"))
         self.max_retries = max(1, int(os.getenv("MAX_RETRIES", "1")))
         self.max_queue = max(0, int(os.getenv("MAX_QUEUE", "16")))
         self._waiting = 0
@@ -322,11 +321,12 @@ class AsyncEngine:
             "--disable-dev-shm-usage",
             "--window-size=1280,800",
             "--disable-blink-features=AutomationControlled",
-            # Xvfb has no GPU; without software WebGL the canvas is unavailable
-            # and Turnstile's managed challenge never turns green.
-            "--enable-unsafe-swiftshader",
+            # Xvfb has no GPU. Mesa's llvmpipe through ANGLE GL gives a
+            # realistic OpenGL 4.6 WebGL2 context; SwiftShader reports a
+            # software Vulkan adapter that Turnstile rejects with 600010.
+            "--ignore-gpu-blocklist",
             "--use-gl=angle",
-            "--use-angle=swiftshader",
+            "--use-angle=gl",
         ]
         extra = os.getenv("EXTRA_ARGS", "").strip()
         if extra:
@@ -341,6 +341,9 @@ class AsyncEngine:
             "headless": False,
             "args": args,
             "ignore_default_args": ["--enable-automation"],
+            # No /dev/dri in the VM: force Mesa's software rasterizer so
+            # ANGLE's GL backend can create the WebGL2 context.
+            "env": {**os.environ, "LIBGL_ALWAYS_SOFTWARE": "1"},
         }
         if launch_proxy:
             opts["proxy"] = {"server": launch_proxy}
@@ -353,10 +356,11 @@ class AsyncEngine:
         return await self._pw.chromium.launch(**opts)
 
     async def _ctx_options(self, proxy: Optional[str]) -> Dict[str, Any]:
+        # Keep the context native: context-level UA/locale emulation is a
+        # detectable CDP signal on Cloudflare's managed challenge and causes
+        # Turnstile error 600010.  The real Chrome build already has the UA
+        # and client hints recorded in ``self._ua`` / ``self._meta``.
         opts: Dict[str, Any] = {
-            "user_agent": self._ua,
-            "locale": "en-US",
-            "color_scheme": "dark",
             "ignore_https_errors": True,
             "screen": {"width": 1920, "height": 1080},
             "viewport": {"width": 1280, "height": 800},
@@ -373,7 +377,6 @@ class AsyncEngine:
                     "accuracy": 0.7,
                 },
                 permissions=["geolocation", "notifications"],
-                locale=geo["locale"],
             )
         return opts
 
@@ -406,9 +409,11 @@ class AsyncEngine:
             raise RuntimeError("browser_disconnected")
         opts = await self._ctx_options(proxy)
         ctx = await self._browser.new_context(**opts)
-        await ctx.add_init_script(get_stealth_js())
+        # Do not inject the fingerprint-override script here: patchright already
+        # masks CDP tells, and overriding navigator.plugins/WebGL in JS is
+        # itself detectable (plugins becomes a plain Array, WebGL2 mismatches)
+        # and caused Turnstile 600010 on real sitekeys.
         page = await ctx.new_page()
-        await self._apply_ua_override(ctx, page)
         return ctx, page
 
     async def _apply_ua_override(self, ctx: BrowserContext, page: Page,

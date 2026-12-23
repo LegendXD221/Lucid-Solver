@@ -40,6 +40,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from solver import __version__ as SOLVER_VERSION
 from solver.async_engine import AsyncEngine
+from solver.page_meta import fetch_page_meta
 from solver.proxy import ProxyManager
 from solver.web import HOMEPAGE_HTML
 
@@ -177,7 +178,7 @@ metrics = _Metrics()
 proxy_manager = ProxyManager()
 engine = AsyncEngine()
 
-_POOL_PROXY_AUTO = os.getenv("PROXY_POOL_AUTO", "true").strip().lower() in (
+_POOL_PROXY_AUTO = os.getenv("PROXY_POOL_AUTO", "false").strip().lower() in (
     "1", "true", "yes", "on",
 )
 _PROXY_NET_HINTS = (
@@ -197,6 +198,26 @@ def _choose_proxy(explicit: Optional[str], use_pool: bool) -> Optional[str]:
     if proxy is None and use_pool:
         logger.warning("pool_proxy_requested_but_empty")
     return proxy
+
+
+async def _fill_page_meta(
+    url: str, proxy: Optional[str], action: Optional[str],
+    cdata: Optional[str],
+) -> tuple[Optional[str], Optional[str]]:
+    """Fill missing Turnstile action/cdata from the page's live attributes.
+
+    A fresh page GET may rotate cData server-side, so when we fetch we prefer
+    the fetched values for any field we filled and use them for both fields
+    when present.
+    """
+    if action is not None and cdata is not None:
+        return action, cdata
+    meta = await fetch_page_meta(url, proxy)
+    if meta.get("action") is not None:
+        action = meta["action"]
+    if meta.get("cdata") is not None:
+        cdata = meta["cdata"]
+    return action, cdata
 
 
 def _note_proxy_result(proxy: Optional[str], result: Dict[str, Any]) -> None:
@@ -509,6 +530,9 @@ def create_app() -> FastAPI:
     )
     async def solve(req: SolveRequest) -> JSONResponse:
         proxy = _choose_proxy(req.proxy, req.use_pool_proxy)
+        action, cdata = await _fill_page_meta(
+            req.url, proxy, req.action, req.cdata,
+        )
 
         logger.info(
             "solve_request",
@@ -519,6 +543,8 @@ def create_app() -> FastAPI:
                 "theme": req.theme,
                 "size": req.size,
                 "proxy": bool(proxy),
+                "has_action": action is not None,
+                "has_cdata": cdata is not None,
             },
         )
 
@@ -528,8 +554,8 @@ def create_app() -> FastAPI:
                 sitekey=req.sitekey,
                 proxy=proxy,
                 widget_type=req.widget_type,
-                action=req.action,
-                cdata=req.cdata,
+                action=action,
+                cdata=cdata,
                 theme=req.theme,
                 size=req.size,
                 language=req.language,
@@ -624,13 +650,16 @@ def create_app() -> FastAPI:
         async def _run_one(task: BatchTask) -> Dict[str, Any]:
             proxy = _choose_proxy(task.proxy, False)
             try:
+                action, cdata = await _fill_page_meta(
+                    task.url, proxy, task.action, task.cdata,
+                )
                 result = await engine.solve(
                     url=task.url,
                     sitekey=task.sitekey,
                     proxy=proxy,
                     widget_type=task.widget_type,
-                    action=task.action,
-                    cdata=task.cdata,
+                    action=action,
+                    cdata=cdata,
                     theme=task.theme,
                     size=task.size,
                     language=task.language,

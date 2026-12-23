@@ -62,6 +62,7 @@ better than the defaults.
 │   ├── token_poller.py    # wait_for_token() + extract_useragent()
 │   ├── core.py            # TurnstileSolver orchestrator + get_solver()
 │   ├── proxy.py           # ProxyManager (round-robin pool)
+│   ├── page_meta.py       # Fetches live action/cdata from target page
 │   └── api.py             # FastAPI app + metrics + JSON logging
 ├── Dockerfile             # python:3.11-slim + system Google Chrome
 ├── requirements.txt       # All deps pinned
@@ -113,14 +114,14 @@ uvicorn solver.api:app --host 0.0.0.0 --port 8000 --workers 4
 | `API_KEY`       | *(empty)*   | When set, every request must send `X-API-Key: <value>`.             |
 | `HEADLESS`      | `true`      | Run the browser without a window. Set `false` for Cloudflare managed challenges; `start.sh` launches Xvfb automatically when `DISPLAY` is unset. |
 | `MAX_RETRIES`   | `3`         | Attempts before a solve fails.                                       |
-| `SOLVE_TIMEOUT` | `30`        | Per-attempt timeout in seconds.                                      |
+| `SOLVE_TIMEOUT` | `45`        | Per-attempt timeout in seconds. Interactive managed challenges take ~12-20s. |
 | `USER_AGENT`    | *(default)* | Override the browser UA.                                             |
 | `BROWSER_TYPE`  | `chromium`  | `chromium` (patched) \| `chrome` (system) \| `msedge` (system).     |
 | `BROWSER_PATH`  | *(auto)*    | Explicit path to a browser binary.                                   |
 | `PROXY_LIST`    | *(empty)*   | Comma-separated proxies.                                             |
 | `PROXIES_FILE`  | `proxies.txt` | Fallback proxy file.                                               |
 | `PROXY_POOL_ENABLED` | `true` | Fetch, validate, persist and auto-prune a daily public proxy pool.  |
-| `PROXY_POOL_AUTO`    | `true` | Rotate a pool proxy per request whenever `proxy` is omitted.       |
+| `PROXY_POOL_AUTO`    | `false` | Rotate a pool proxy per request whenever `proxy` is omitted. Off by default because free datacenter proxies are often flagged by Turnstile; enable with `PROXY_POOL_AUTO=true` or `use_pool_proxy: true`. |
 | `PROXY_POOL_STATE`   | `proxy_pool.json` | Validated pool state persisted across restarts.              |
 | `PROXY_SOURCES` | *(ProxMint http/https/socks5)* | Comma-separated JSON feeds returning `{"rows":[{"ip","port","protocol"}]}`. |
 | `PROXY_REFRESH_S` | `86400`   | Fetch a fresh batch interval in seconds (default daily).            |
@@ -351,6 +352,15 @@ curl -s http://127.0.0.1:8000/stats | jq
   better anti-detection.  v1 used DrissionPage.
 - **Worker isolation.** `WORKERS=4` runs four independent processes.  Each
   keeps its own stats; `GET /stats` reports the current worker's view.
+- **Action / cData auto-fill.** If `action` or `cdata` is omitted, `/solve`
+  fetches the target page once and reads the live `.cf-turnstile`
+  `data-action` / `data-cdata` attributes. Gateways such as LootLabs rotate
+  cData per page load and reject tokens that do not echo the current value.
+- **Software WebGL (no GPU).** Chrome runs on Xvfb with Mesa's llvmpipe
+  through ANGLE (`--ignore-gpu-blocklist --use-gl=angle --use-angle=gl`,
+  `LIBGL_ALWAYS_SOFTWARE=1`). Install `libegl1 libegl-mesa0 libgles2
+  libgl1-mesa-dri` on the host; SwiftShader's Vulkan adapter is rejected by
+  real sitekeys with Turnstile `error:600010`.
 - **Token TTL.** Turnstile tokens are valid for ~300 seconds.  Solve
   immediately before consuming.
 - **Resource usage.** Each worker spawns a Chromium process.  Size `WORKERS`

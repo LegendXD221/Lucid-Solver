@@ -34,6 +34,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libdrm2 libdbus-1-3 libxkbcommon0 libxcomposite1 libxdamage1 \
         libxfixes3 libxrandr2 libgbm1 libpango-1.0-0 libcairo2 \
         libasound2 libatspi2.0-0 libxshmfence1 \
+        libegl1 libegl-mesa0 libgles2 libgl1-mesa-dri fonts-dejavu-core \
     && wget -q https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -O /tmp/chrome.deb \
     && dpkg -i /tmp/chrome.deb || apt-get install -f -y --no-install-recommends \
     && rm -f /tmp/chrome.deb \

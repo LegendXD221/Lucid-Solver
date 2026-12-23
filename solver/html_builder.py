@@ -44,7 +44,10 @@ def build_config(
     if action:
         cfg["action"] = action
     if cdata:
-        cfg["cdata"] = cdata
+        # Turnstile's JS render option is camelCase ``cData``; a lowercase
+        # ``cdata`` key is silently ignored, producing tokens that lack the
+        # custom data and fail the site's server-side verification.
+        cfg["cData"] = cdata
     if language and language != "auto":
         cfg["language"] = language
     # Sensible retry defaults so the widget retries on its own.
