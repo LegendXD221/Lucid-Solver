@@ -29,6 +29,7 @@ import os
 import sys
 import threading
 import time
+import traceback
 from collections import deque
 from contextlib import asynccontextmanager
 from typing import Any, Deque, Dict, Optional
@@ -122,7 +123,11 @@ class _Metrics:
             else:
                 self._solves_failed += 1
                 err = result.get("error") or "unknown"
-                bucket = err.split(":", 1)[0].strip()
+                code = result.get("error_code")
+                if code:
+                    bucket = str(code)
+                else:
+                    bucket = err.split(":", 1)[0].strip() or "unknown"
                 self._errors[bucket] = self._errors.get(bucket, 0) + 1
             self._last_solve = {
                 "status": status,
@@ -131,6 +136,8 @@ class _Metrics:
                 "widget_type": wt,
                 "cached": bool(result.get("cached")),
                 "solver": result.get("solver"),
+                "error_code": result.get("error_code"),
+                "error": result.get("error"),
                 "ts": round(time.time(), 3),
             }
 
@@ -282,6 +289,8 @@ class SolveResponse(BaseModel):
     widget_type: str
     proxy_used: Optional[str] = None
     error: Optional[str] = None
+    error_code: Optional[str] = None
+    stack: Optional[str] = None
     cached: Optional[bool] = None
     solver: Optional[str] = None
 
@@ -478,25 +487,53 @@ def create_app() -> FastAPI:
             },
         )
 
-        result = await engine.solve(
-            url=req.url,
-            sitekey=req.sitekey,
-            proxy=proxy,
-            widget_type=req.widget_type,
-            action=req.action,
-            cdata=req.cdata,
-            theme=req.theme,
-            size=req.size,
-            language=req.language,
-            appearance=req.appearance,
-            execution=req.execution,
-        )
+        try:
+            result = await engine.solve(
+                url=req.url,
+                sitekey=req.sitekey,
+                proxy=proxy,
+                widget_type=req.widget_type,
+                action=req.action,
+                cdata=req.cdata,
+                theme=req.theme,
+                size=req.size,
+                language=req.language,
+                appearance=req.appearance,
+                execution=req.execution,
+            )
+        except Exception as exc:
+            stack = traceback.format_exc()
+            logger.error(
+                "solve_crash error=%s stack=%s",
+                f"{type(exc).__name__}: {exc}"[:200], stack[-1200:],
+                extra={"stack": stack[-4000:]},
+            )
+            payload = SolveResponse(
+                token=None,
+                elapsed_ms=0,
+                useragent=None,
+                status="failed",
+                attempts=0,
+                widget_type=req.widget_type,
+                error=f"{type(exc).__name__}: {exc}",
+                error_code="internal_error",
+                stack=stack[-4000:],
+                solver="browser",
+            ).model_dump()
+            metrics.record(payload)
+            return JSONResponse(status_code=500, content=payload)
         metrics.record(result)
 
         status = result.get("status", "failed")
         if status != "success":
+            code = str(result.get("error_code") or "")
+            http_status = {
+                "queue_full": 429,
+                "queue_timeout": 503,
+                "solve_timeout": 504,
+            }.get(code, 502)
             return JSONResponse(
-                status_code=502,
+                status_code=http_status,
                 content=SolveResponse(**result).model_dump(),
             )
         return JSONResponse(status_code=200, content=SolveResponse(**result).model_dump())
@@ -566,7 +603,18 @@ def create_app() -> FastAPI:
                     language=task.language,
                 )
             except Exception as exc:
-                return {"status": "failed", "error": str(exc), "elapsed_ms": 0}
+                stack = traceback.format_exc()
+                logger.error(
+                    "batch_task_crash error=%s stack=%s",
+                    f"{type(exc).__name__}: {exc}"[:200], stack[-1200:],
+                )
+                return {
+                    "status": "failed",
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "error_code": "internal_error",
+                    "stack": stack[-4000:],
+                    "elapsed_ms": 0,
+                }
 
         results = await asyncio.gather(*[_run_one(t) for t in req.tasks])
         for r in results:

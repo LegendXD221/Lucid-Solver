@@ -740,6 +740,43 @@ async def _page_html(page: Any, max_len: Optional[int] = None) -> str:
     return html
 
 
+# Cheap per-tick probe: reading page.content() on a heavy app page costs tens of
+# milliseconds of CPU; this reads only the fields the wait loop needs and the
+# full HTML is fetched once when the page actually looks cleared or blocked.
+_PROBE_JS = """() => {
+    let t = '';
+    try { t = document.title || ''; } catch (e) {}
+    let rs = '';
+    try { rs = document.readyState || ''; } catch (e) {}
+    let iframe = false;
+    try {
+        const frames = document.getElementsByTagName('iframe');
+        for (let i = 0; i < frames.length; i++) {
+            const s = frames[i].src || '';
+            if ((s.indexOf('challenges.cloudflare.com') >= 0
+                 || s.indexOf('/cdn-cgi/challenge-platform/') >= 0)
+                && s.indexOf('/turnstile/') < 0) {
+                iframe = true;
+                break;
+            }
+        }
+    } catch (e) {}
+    let blocked = false;
+    let len = 0;
+    try {
+        const txt = ((document.body && document.body.innerText) || '').slice(0, 3000).toLowerCase();
+        blocked = txt.indexOf('you have been blocked') >= 0
+            || txt.indexOf('error 1020') >= 0
+            || txt.indexOf('unable to access') >= 0
+            || txt.indexOf('access denied') >= 0;
+        len = ((document.documentElement && document.documentElement.outerHTML) || '').length;
+    } catch (e) {}
+    let url = '';
+    try { url = String(location.href || ''); } catch (e) {}
+    return [t, rs, iframe, blocked, len, url];
+}"""
+
+
 async def clear_cloudflare_challenge(
     page: Any,
     url: str,
@@ -803,53 +840,131 @@ async def clear_cloudflare_challenge(
     deadline = started + max(1.0, timeout)
     last_state: Dict[str, Any] = {}
     html = ""
-    stuck_without_clearance_since = 0.0
+    probe_errors = 0
     while time.monotonic() < deadline:
         clicks = await click_captcha_checkboxes(page, click_state)
         if clicks:
             click_count += clicks
             loop_count += 1
-        html = await _page_html(page)
-        title = await _page_title(page)
-        state = _challenge_page_state(page, tracker, html, title)
-        last_state = state
-        if state["cleared"]:
-            elapsed_ms = int((time.monotonic() - started) * 1000)
-            logger.info(
-                "challenge_cleared elapsed_ms=%d clicks=%d loops=%d status=%s",
-                elapsed_ms, click_count, loop_count, state.get("status"),
+        probe: Any = None
+        try:
+            probe = await asyncio.wait_for(page.evaluate(_PROBE_JS), timeout=2.0)
+        except Exception:
+            probe = None
+        if isinstance(probe, (list, tuple)) and len(probe) >= 6:
+            probe_errors = 0
+            p_title = str(probe[0] or "")
+            p_iframe = bool(probe[2])
+            p_blocked = bool(probe[3])
+            p_len = int(probe[4] or 0)
+            p_url = str(probe[5] or "")
+            last_doc = tracker.last_doc
+            p_status = int(last_doc.get("status") or 0)
+            p_cf = str(last_doc.get("cf_mitigated") or "").lower()
+            low_title = p_title.lower()
+            is_ch_title = any(hint in low_title for hint in _CHALLENGE_TITLE_HINTS)
+            is_ch_url = (
+                "/cdn-cgi/challenge-platform/" in p_url or "__cf_chl_" in p_url
             )
-            return {
-                "cleared": True,
-                "error": "",
-                "detail": "",
-                "html": html,
-                "title": title,
-                "final_url": state.get("url", ""),
-                "http_status": state.get("status", 0),
-                "cf_mitigated": state.get("cf_mitigated", ""),
-                "clicks": click_count,
-                "loops": loop_count,
-                "elapsed_ms": elapsed_ms,
-            }
-        if state["is_blocked"]:
-            return {
-                "cleared": False,
-                "error": "cf_block_page",
-                "detail": (
-                    f"title={title[:80]!r} status={state.get('status')} "
-                    f"cf_mitigated={state.get('cf_mitigated')!r} url={state.get('url','')[:160]}"
-                ),
-                "html": html,
-                "title": title,
-                "final_url": state.get("url", ""),
-                "http_status": state.get("status", 0),
-                "cf_mitigated": state.get("cf_mitigated", ""),
-                "clicks": click_count,
-                "loops": loop_count,
-                "elapsed_ms": int((time.monotonic() - started) * 1000),
-            }
-        await asyncio.sleep(0.25)
+            looks_clear = (
+                p_status == 200
+                and p_cf != "challenge"
+                and not is_ch_title
+                and not is_ch_url
+                and not p_iframe
+                and not p_blocked
+                and p_len > 200
+            )
+            if looks_clear or p_blocked:
+                html = await _page_html(page)
+                title = p_title or await _page_title(page)
+                state = _challenge_page_state(page, tracker, html, title)
+                last_state = state
+                if state["cleared"]:
+                    elapsed_ms = int((time.monotonic() - started) * 1000)
+                    logger.info(
+                        "challenge_cleared elapsed_ms=%d clicks=%d loops=%d status=%s",
+                        elapsed_ms, click_count, loop_count, state.get("status"),
+                    )
+                    return {
+                        "cleared": True,
+                        "error": "",
+                        "detail": "",
+                        "html": html,
+                        "title": title,
+                        "final_url": state.get("url", ""),
+                        "http_status": state.get("status", 0),
+                        "cf_mitigated": state.get("cf_mitigated", ""),
+                        "clicks": click_count,
+                        "loops": loop_count,
+                        "elapsed_ms": elapsed_ms,
+                    }
+                if state["is_blocked"]:
+                    return {
+                        "cleared": False,
+                        "error": "cf_block_page",
+                        "detail": (
+                            f"title={title[:80]!r} status={state.get('status')} "
+                            f"cf_mitigated={state.get('cf_mitigated')!r} "
+                            f"url={state.get('url','')[:160]}"
+                        ),
+                        "html": html,
+                        "title": title,
+                        "final_url": state.get("url", ""),
+                        "http_status": state.get("status", 0),
+                        "cf_mitigated": state.get("cf_mitigated", ""),
+                        "clicks": click_count,
+                        "loops": loop_count,
+                        "elapsed_ms": int((time.monotonic() - started) * 1000),
+                    }
+        else:
+            probe_errors += 1
+            if probe_errors >= 4:
+                # Evaluate keeps failing (cross-process navigation); fall back
+                # to the heavier content read so the loop still makes progress.
+                html = await _page_html(page)
+                title = await _page_title(page)
+                state = _challenge_page_state(page, tracker, html, title)
+                last_state = state
+                if state["cleared"]:
+                    elapsed_ms = int((time.monotonic() - started) * 1000)
+                    logger.info(
+                        "challenge_cleared elapsed_ms=%d clicks=%d loops=%d status=%s",
+                        elapsed_ms, click_count, loop_count, state.get("status"),
+                    )
+                    return {
+                        "cleared": True,
+                        "error": "",
+                        "detail": "",
+                        "html": html,
+                        "title": title,
+                        "final_url": state.get("url", ""),
+                        "http_status": state.get("status", 0),
+                        "cf_mitigated": state.get("cf_mitigated", ""),
+                        "clicks": click_count,
+                        "loops": loop_count,
+                        "elapsed_ms": elapsed_ms,
+                    }
+                if state["is_blocked"]:
+                    return {
+                        "cleared": False,
+                        "error": "cf_block_page",
+                        "detail": (
+                            f"title={title[:80]!r} status={state.get('status')} "
+                            f"cf_mitigated={state.get('cf_mitigated')!r} "
+                            f"url={state.get('url','')[:160]}"
+                        ),
+                        "html": html,
+                        "title": title,
+                        "final_url": state.get("url", ""),
+                        "http_status": state.get("status", 0),
+                        "cf_mitigated": state.get("cf_mitigated", ""),
+                        "clicks": click_count,
+                        "loops": loop_count,
+                        "elapsed_ms": int((time.monotonic() - started) * 1000),
+                    }
+                probe_errors = 0
+        await asyncio.sleep(0.12)
 
     cookies: List[Dict[str, Any]] = []
     try:

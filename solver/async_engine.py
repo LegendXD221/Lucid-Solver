@@ -25,6 +25,7 @@ import shutil
 import socket
 import tempfile
 import time
+import traceback
 from contextlib import asynccontextmanager
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import quote, urlparse
@@ -59,11 +60,23 @@ from solver.utils import env_bool
 
 logger = logging.getLogger("solver.engine")
 
+
+class SolveError(RuntimeError):
+    """Typed solver failure so API/logs expose a stable error_code."""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        self.code = code
+        self.detail = detail or code
+        super().__init__(f"{code}: {detail}" if detail and detail != code else code)
+
+
 # ─── Timing constants ──────────────────────────────────────────────────────
-_POLL_S = max(0.005, int(os.getenv("POLL_MS", "10")) / 1000.0)
+# Polling at 10ms hammered the CDP pipe and starved page JS on 1.46 CPUs;
+# 80ms cuts event-loop + browser overhead without adding perceptible latency.
+_POLL_S = max(0.02, int(os.getenv("POLL_MS", "80")) / 1000.0)
 _HC_POLL_S = max(0.01, int(os.getenv("HC_POLL_MS", "30")) / 1000.0)
-_CLICK_COOLDOWN_S = max(0.2, float(os.getenv("CLICK_COOLDOWN", "0.8")))
-_HC_CLICK_COOLDOWN_S = max(0.2, float(os.getenv("HC_CLICK_COOLDOWN", "1.0")))
+_CLICK_RETRY_S = max(0.5, float(os.getenv("CLICK_RETRY_S", "2.0")))
+_MAX_CLICKS = max(1, int(os.getenv("MAX_CLICKS", "2")))
 _MIN_TOKEN_LEN = 20
 _CLICK_OFFSET_X = 30
 _CLICK_OFFSET_Y = 34
@@ -183,9 +196,11 @@ class AsyncEngine:
     def __init__(self) -> None:
         self.headless = env_bool("HEADLESS", True)
         self.pool_size = max(1, int(os.getenv("POOL_SIZE", "3")))  # 3 for 4GB
-        self.queue_timeout = float(os.getenv("QUEUE_TIMEOUT", "120"))
-        self.timeout = float(os.getenv("SOLVE_TIMEOUT", "30"))
+        self.queue_timeout = float(os.getenv("QUEUE_TIMEOUT", "20"))
+        self.timeout = float(os.getenv("SOLVE_TIMEOUT", "8"))
         self.max_retries = max(1, int(os.getenv("MAX_RETRIES", "1")))
+        self.max_queue = max(0, int(os.getenv("MAX_QUEUE", "16")))
+        self._waiting = 0
         self.recycle_every = max(0, int(os.getenv("RECYCLE_EVERY", "200")))
         self.cfsolve_bin = os.getenv("CFSOLVE_BIN", "").strip()
         self.cfsolve_profile = os.getenv("CFSOLVE_PROFILE", "").strip()
@@ -194,7 +209,9 @@ class AsyncEngine:
             and os.path.isfile(self.cfsolve_bin)
             and os.path.isfile(self.cfsolve_profile)
         )
-        self.cfsolve_enabled = env_bool("CFSOLVE_ENABLED", paths_ok) and paths_ok
+        # Opt-in only: the request-based lane is broken against current
+        # Cloudflare VM scripts and must not burn time on every solve.
+        self.cfsolve_enabled = env_bool("CFSOLVE_ENABLED", False) and paths_ok
         self.cfsolve_fallback = env_bool("CFSOLVE_FALLBACK", True)
         self.cfsolve_timeout = float(os.getenv("CFSOLVE_TIMEOUT", str(self.timeout)))
         self.cfsolve_retry_s = float(os.getenv("CFSOLVE_RETRY_S", "60"))
@@ -203,6 +220,7 @@ class AsyncEngine:
         self._cfsolve_ok = 0
         self._cfsolve_fail = 0
         self._cfsolve_down_until = 0.0
+        self._cfsolve_disabled_reason = ""
         self._cfsolve_ua = DEFAULT_UA
         if self.cfsolve_enabled:
             try:
@@ -230,12 +248,19 @@ class AsyncEngine:
         self._inflight: Dict[Tuple[Any, ...], asyncio.Future] = {}
         self._dedup_hits = 0
         self._active = 0
+        self._reap_tasks: set[asyncio.Task] = set()
         self._last_mem_check = 0.0
-        # Cloudflare challenge / work.ink persistent contexts, keyed proxy + UA.
+        # Cloudflare challenge / work.ink persistent contexts, pooled per proxy+UA.
+        # A single shared context serialises every challenge request; a small
+        # pool keeps cached hits parallel while staying inside the 4GB cgroup.
         self._challenge_sessions: Dict[str, Dict[str, Any]] = {}
         self._challenge_sessions_lock = asyncio.Lock()
         self._challenge_cache: Dict[Tuple[str, str], Dict[str, Any]] = {}
-        self._challenge_max_sessions = max(1, int(os.getenv("CHALLENGE_MAX_SESSIONS", "6")))
+        self._challenge_pool = max(1, int(os.getenv("CHALLENGE_POOL", "2")))
+        self._challenge_max_sessions = max(
+            self._challenge_pool, int(os.getenv("CHALLENGE_MAX_SESSIONS", "6"))
+        )
+        self._challenge_retry = env_bool("CHALLENGE_RETRY", True)
         self._challenge_state_dir = os.getenv(
             "CHALLENGE_STATE_DIR", os.path.join(tempfile.gettempdir(), "lucid-challenge-state")
         )
@@ -266,6 +291,9 @@ class AsyncEngine:
 
     async def stop(self) -> None:
         self._started = False
+        for task in list(self._reap_tasks):
+            task.cancel()
+        self._reap_tasks.clear()
         await self._drop_challenge_sessions()
         for slot in self._slots:
             try:
@@ -308,11 +336,14 @@ class AsyncEngine:
             args.append(f"--host-resolver-rules=MAP *.challenges.cloudflare.com {ip}")
         if self.headless:
             args.append("--headless=new")
+        launch_proxy = os.getenv("LAUNCH_PROXY", "").strip()
         opts: Dict[str, Any] = {
             "headless": False,
             "args": args,
             "ignore_default_args": ["--enable-automation"],
         }
+        if launch_proxy:
+            opts["proxy"] = {"server": launch_proxy}
         if self.browser_path:
             opts["executable_path"] = self.browser_path
         elif self.browser_type == "chrome":
@@ -429,18 +460,31 @@ class AsyncEngine:
         except Exception as exc:
             logger.warning("warm_slot_%d_failed: %s", slot.idx, str(exc)[:80])
 
-    async def _reset_slot(self, slot: _Slot) -> None:
+    async def _reap_context(self, ctx: BrowserContext, delay: float = 0.0) -> None:
+        try:
+            if delay:
+                await asyncio.sleep(delay)
+            await asyncio.wait_for(ctx.close(), timeout=10.0)
+        except Exception:
+            pass
+
+    async def _reset_slot(self, slot: _Slot, warm: bool = True) -> None:
         if self._browser is None or not self._browser.is_connected():
             await self._rebuild()
             return
-        try:
-            await slot.ctx.close()
-        except Exception:
-            pass
-        ctx, page = await self._open_context(None)
+        old_ctx = slot.ctx
+        ctx, page = await asyncio.wait_for(self._open_context(None), timeout=3.0)
         slot.ctx, slot.page = ctx, page
         slot.solves = 0
-        await self._warm_slot(slot)
+        try:
+            await asyncio.wait_for(old_ctx.close(), timeout=0.5)
+        except Exception:
+            # A pegged renderer can stall CDP close; reap it off the request path.
+            task = asyncio.create_task(self._reap_context(old_ctx, delay=0.5))
+            self._reap_tasks.add(task)
+            task.add_done_callback(self._reap_tasks.discard)
+        if warm:
+            await self._warm_slot(slot)
 
     async def _rebuild(self) -> None:
         """Relaunch Chrome after a crash, reusing slot objects."""
@@ -537,18 +581,27 @@ class AsyncEngine:
                     raise RuntimeError(
                         f"cfsolve_timeout after {self.cfsolve_timeout:.1f}s"
                     )
+            raw_out = stdout.decode("utf-8", errors="replace").strip()
+            raw_err = stderr.decode("utf-8", errors="replace").strip()
+            if proxy:
+                raw_out = raw_out.replace(proxy, "<proxy>")
+                raw_err = raw_err.replace(proxy, "<proxy>")
+            if proxy_arg:
+                raw_out = raw_out.replace(proxy_arg, "<proxy>")
+                raw_err = raw_err.replace(proxy_arg, "<proxy>")
+            combined = f"{raw_out}\n{raw_err}"
+            if "installs no program runner" in combined:
+                raise SolveError(
+                    "cfsolve_incompatible",
+                    "the script installs no program runner",
+                )
             if proc.returncode != 0:
-                err = stderr.decode("utf-8", errors="replace").strip()
-                if proxy:
-                    err = err.replace(proxy, "<proxy>")
-                if proxy_arg:
-                    err = err.replace(proxy_arg, "<proxy>")
-                lines = [line for line in err.splitlines() if line.strip()]
+                lines = [line for line in raw_err.splitlines() if line.strip()]
                 detail = lines[-1] if lines else f"exit {proc.returncode}"
-                raise RuntimeError(detail[:160])
-            token = stdout.decode("utf-8", errors="replace").strip()
+                raise SolveError("cfsolve_failed", detail[:160])
+            token = raw_out
             if len(token) <= _MIN_TOKEN_LEN:
-                raise RuntimeError("cfsolve_token_empty")
+                raise SolveError("cfsolve_token_empty", "cfsolve returned no token")
             return token
         finally:
             shutil.rmtree(outdir, ignore_errors=True)
@@ -666,7 +719,17 @@ class AsyncEngine:
             except Exception as exc:
                 self._cfsolve_fail += 1
                 self._cfsolve_down_until = time.monotonic() + self.cfsolve_retry_s
-                logger.warning("cfsolve_failed: %s", str(exc)[:160])
+                msg = str(exc)
+                logger.warning("cfsolve_failed: %s", msg[:160])
+                if "no program runner" in msg or isinstance(exc, SolveError) and exc.code == "cfsolve_incompatible":
+                    # Script shape changed upstream; retrying this binary can
+                    # never succeed, so disable the lane for this process.
+                    self.cfsolve_enabled = False
+                    self._cfsolve_disabled_reason = "incompatible_script_runner"
+                    logger.warning(
+                        "cfsolve_disabled: installed binary cannot parse the "
+                        "current Cloudflare VM script",
+                    )
                 if not self.cfsolve_fallback:
                     elapsed_ms = int((time.monotonic() - started) * 1000)
                     return SolveResult(
@@ -677,8 +740,11 @@ class AsyncEngine:
                         attempts=1,
                         proxy_used=proxy,
                         widget_type=widget_type,
-                        error=f"cfsolve: {str(exc)[:120]}",
-                        extra={"solver": "cfsolve"},
+                        error=f"cfsolve: {msg[:120]}",
+                        extra={
+                            "solver": "cfsolve",
+                            "error_code": "cfsolve_failed",
+                        },
                     ).to_dict()
             else:
                 if token:
@@ -706,29 +772,60 @@ class AsyncEngine:
         if not self._started:
             await self.start()
         assert self._free is not None
+        if self._waiting >= self.max_queue:
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            return SolveResult(
+                token=None,
+                elapsed_ms=elapsed_ms,
+                useragent=self._ua,
+                status="failed",
+                attempts=0,
+                proxy_used=proxy,
+                widget_type=widget_type,
+                error=f"queue_full: {self._waiting} requests already waiting (max {self.max_queue})",
+                extra={"solver": "browser", "error_code": "queue_full"},
+            ).to_dict()
+        self._waiting += 1
         try:
             slot = await asyncio.wait_for(self._free.get(), timeout=self.queue_timeout)
         except asyncio.TimeoutError:
+            elapsed_ms = int((time.monotonic() - started) * 1000)
             return SolveResult(
                 token=None,
-                elapsed_ms=int((time.monotonic() - started) * 1000),
-                useragent=None,
+                elapsed_ms=elapsed_ms,
+                useragent=self._ua,
                 status="failed",
                 attempts=0,
                 proxy_used=proxy,
                 widget_type=widget_type,
                 error=f"queue_timeout: no browser available within {self.queue_timeout:.0f}s",
+                extra={"solver": "browser", "error_code": "queue_timeout"},
             ).to_dict()
+        finally:
+            self._waiting -= 1
 
         last_error: Optional[str] = None
+        last_code: str = "unknown"
+        last_stack: str = ""
         last_ua: Optional[str] = None
+        deadline = started + max(1.0, self.timeout)
         self._active += 1
+        slot_released = False
         try:
             for attempt in range(1, self.max_retries + 1):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.25:
+                    last_code = "solve_timeout"
+                    last_error = f"solve_timeout: exceeded {self.timeout:.1f}s budget"
+                    break
                 try:
-                    token, ua = await self._solve_once(
-                        slot, url, sitekey, proxy, widget_type, action, cdata,
-                        theme, size, language, appearance, execution,
+                    token, ua = await asyncio.wait_for(
+                        self._solve_once(
+                            slot, url, sitekey, proxy, widget_type, action, cdata,
+                            theme, size, language, appearance, execution,
+                            timeout=remaining,
+                        ),
+                        timeout=remaining + 0.2,
                     )
                     elapsed_ms = int((time.monotonic() - started) * 1000)
                     slot.solves += 1
@@ -751,51 +848,126 @@ class AsyncEngine:
                     )
                     return result
                 except Exception as exc:
-                    last_error = f"{type(exc).__name__}: {exc}"
                     last_ua = self._ua
+                    if isinstance(exc, SolveError):
+                        last_code, last_error = exc.code, str(exc)
+                    elif isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+                        last_code = "solve_timeout"
+                        last_error = f"solve_timeout: exceeded {self.timeout:.1f}s budget"
+                    else:
+                        raw = str(exc)
+                        if any(tok in raw for tok in (
+                            "Target page, context or browser has been closed",
+                            "Browser closed",
+                            "browser has been closed",
+                            "Target closed",
+                        )):
+                            last_code = "browser_crashed"
+                        else:
+                            last_code = type(exc).__name__
+                        last_error = f"{type(exc).__name__}: {raw[:240]}"
+                        last_stack = "".join(traceback.format_exception(
+                            type(exc), exc, exc.__traceback__,
+                        ))[-3000:]
+                        logger.error(
+                            "solve_exception code=%s error=%s stack=%s",
+                            last_code, last_error[:200], last_stack[-1200:],
+                        )
                     logger.warning(
-                        "solve_attempt_failed %d error=%s",
-                        attempt, last_error[:100],
+                        "solve_attempt_failed %d code=%s error=%s",
+                        attempt, last_code, last_error[:160],
                     )
-                    if not proxy:
+                    # Never hold the HTTP response on browser recovery: recycle
+                    # the slot in a detached task and release it when clean.
+                    if attempt < self.max_retries and deadline - time.monotonic() > 1.0 and not proxy:
                         try:
-                            await self._reset_slot(slot)
-                        except Exception as reset_exc:
-                            logger.warning("slot_reset_failed: %s", str(reset_exc)[:100])
-                            break
-                    if attempt < self.max_retries:
-                        await asyncio.sleep(0.1 * attempt)
+                            await asyncio.wait_for(
+                                self._reset_slot(slot, warm=False), timeout=1.0,
+                            )
+                        except Exception:
+                            pass
+                        continue
+                    if not proxy:
+                        slot_released = True
+                        self._spawn_slot_recycle(slot)
+                    else:
+                        break
         finally:
-            if self.recycle_every and slot.solves >= self.recycle_every:
-                try:
-                    await self._reset_slot(slot)
-                except Exception as recycle_exc:
-                    logger.warning(
-                        "slot_recycle_failed: %s", str(recycle_exc)[:100],
-                    )
-            self._active -= 1
-            assert self._free is not None
-            self._free.put_nowait(slot)
+            if not slot_released:
+                if self.recycle_every and slot.solves >= self.recycle_every and not proxy:
+                    try:
+                        await asyncio.wait_for(
+                            self._reset_slot(slot, warm=False), timeout=2.0,
+                        )
+                    except Exception as recycle_exc:
+                        logger.warning(
+                            "slot_recycle_failed: %s", str(recycle_exc)[:100],
+                        )
+                self._active -= 1
+                assert self._free is not None
+                self._free.put_nowait(slot)
+            else:
+                self._active -= 1
 
         elapsed_ms = int((time.monotonic() - started) * 1000)
-        logger.error("solve_failed elapsed_ms=%d error=%s", elapsed_ms, last_error)
+        logger.error(
+            "solve_failed elapsed_ms=%d code=%s error=%s",
+            elapsed_ms, last_code, last_error,
+        )
+        extra: Dict[str, Any] = {
+            "solver": "browser",
+            "error_code": last_code,
+        }
+        if last_stack:
+            extra["stack"] = last_stack
         return SolveResult(
             token=None,
             elapsed_ms=elapsed_ms,
-            useragent=last_ua,
+            useragent=last_ua or self._ua,
             status="failed",
-            attempts=self.max_retries,
+            attempts=self.max_retries if last_code != "solve_timeout" else 1,
             error=last_error,
             proxy_used=proxy,
             widget_type=widget_type,
+            extra=extra,
         ).to_dict()
+
+    def _spawn_slot_recycle(self, slot: _Slot) -> None:
+        task = asyncio.create_task(self._recycle_slot(slot))
+        self._reap_tasks.add(task)
+        task.add_done_callback(self._reap_tasks.discard)
+
+    async def _recycle_slot(self, slot: _Slot) -> None:
+        try:
+            for _ in range(2):
+                try:
+                    if self._browser is None or not self._browser.is_connected():
+                        await asyncio.wait_for(self._rebuild(), timeout=15)
+                    else:
+                        await asyncio.wait_for(
+                            self._reset_slot(slot, warm=False), timeout=4.0,
+                        )
+                    break
+                except Exception as attempt_exc:
+                    logger.warning(
+                        "slot_recycle_attempt_failed: %s", str(attempt_exc)[:100],
+                    )
+                    await asyncio.sleep(0.2)
+            else:
+                await asyncio.wait_for(self._rebuild(), timeout=15)
+        except Exception as exc:
+            logger.error("slot_recycle_failed: %s", str(exc)[:120])
+        finally:
+            if self._free is not None:
+                self._free.put_nowait(slot)
 
     async def _solve_once(
         self, slot: _Slot, url: str, sitekey: str, proxy: Optional[str],
         widget_type: str, action: Optional[str], cdata: Optional[str],
         theme: str, size: str, language: str, appearance: Optional[str],
-        execution: Optional[str],
+        execution: Optional[str], timeout: Optional[float] = None,
     ) -> Tuple[str, str]:
+        budget = max(0.5, float(timeout if timeout is not None else self.timeout))
         config = build_config(
             sitekey=sitekey, widget_type=widget_type, action=action,
             cdata=cdata, theme=theme, size=size, language=language,
@@ -826,43 +998,124 @@ class AsyncEngine:
 
         try:
             await page.route(pattern, _fulfill)
-            await page.goto(
-                url, wait_until="commit",
-                timeout=max(1.0, self.timeout) * 1000,
-            )
+            try:
+                await page.goto(
+                    url, wait_until="commit",
+                    timeout=max(1.0, budget) * 1000,
+                )
+            except Exception as exc:
+                raw = str(exc)
+                if "Timeout" in raw or "timeout" in raw:
+                    raise SolveError("goto_timeout", f"page.goto exceeded {budget:.1f}s")
+                raise
             t_goto = time.monotonic()
-            token = await self._poll_token(page, widget_type, self.timeout)
+            remaining = max(0.3, (t0 + budget) - time.monotonic())
+            token = await self._poll_token(page, widget_type, remaining)
             t_token = time.monotonic()
             logger.info(
-                "solve_timing goto=%dms token=%dms total=%dms",
+                "solve_timing goto=%dms token=%dms total=%dms budget=%dms",
                 int((t_goto - t0) * 1000),
                 int((t_token - t_goto) * 1000),
                 int((t_token - t0) * 1000),
+                int(budget * 1000),
             )
             if not token:
-                raise RuntimeError("token_empty_after_wait")
-            return token, self._ua
-        finally:
+                raise SolveError(
+                    "token_empty_after_wait",
+                    f"no token within {budget:.1f}s",
+                )
             try:
-                await page.unroute(pattern, _fulfill)
+                await asyncio.wait_for(page.unroute(pattern, _fulfill), timeout=0.5)
             except Exception:
                 pass
+            return token, self._ua
+        finally:
+            # On failure the slot is reset (fresh context) or the ephemeral
+            # context closed, so unroute only needs to run on the success path.
             if ephemeral is not None:
                 try:
-                    await ephemeral.close()
+                    await asyncio.wait_for(ephemeral.close(), timeout=1.0)
                 except Exception:
                     pass
 
+    async def _click_turnstile(self, page: Page) -> bool:
+        """Click the real checkbox inside the Turnstile frame, else the widget box."""
+        for frame in page.frames:
+            if "challenges.cloudflare.com" not in (frame.url or ""):
+                continue
+            try:
+                el = await asyncio.wait_for(
+                    frame.query_selector("input[type=checkbox]"), timeout=0.4,
+                )
+                box = await asyncio.wait_for(el.bounding_box(), timeout=0.4) if el else None
+            except Exception:
+                box = None
+            if box and box.get("width", 0) > 5 and box.get("height", 0) > 5:
+                cx = box["x"] + box["width"] / 2.0
+                cy = box["y"] + box["height"] / 2.0
+                try:
+                    await page.mouse.move(cx - 16, cy - 7, steps=4)
+                    await page.mouse.move(cx, cy, steps=4)
+                    await page.mouse.click(cx, cy)
+                    return True
+                except Exception:
+                    return False
+        try:
+            box = await asyncio.wait_for(
+                page.evaluate(
+                    """() => {
+                        const el = document.querySelector('#cf-turnstile');
+                        if (!el) return [0, 0, 0, 0];
+                        const r = el.getBoundingClientRect();
+                        return [r.x, r.y, r.width, r.height];
+                    }"""
+                ),
+                timeout=0.5,
+            )
+        except Exception:
+            return False
+        if not (isinstance(box, (list, tuple)) and len(box) == 4):
+            return False
+        x, y, w, h = box
+        if w <= 15 or h <= 20:
+            return False
+        cx = x + min(_CLICK_OFFSET_X, w * 0.5)
+        cy = y + min(_CLICK_OFFSET_Y, h * 0.5)
+        try:
+            await page.mouse.move(cx - 12, cy - 5, steps=4)
+            await page.mouse.move(cx, cy, steps=4)
+            await page.mouse.click(cx, cy)
+            return True
+        except Exception:
+            return False
+
     async def _poll_token(self, page: Page, widget_type: str,
                           timeout: float) -> Optional[str]:
-        deadline = time.monotonic() + timeout
+        deadline = time.monotonic() + max(0.2, timeout)
         last_click = 0.0
-        clicked_once = False
+        clicks = 0
+        eval_errors = 0
         while time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             try:
-                state = await page.evaluate(_POLL_JS)
-            except Exception:
+                state = await asyncio.wait_for(
+                    page.evaluate(_POLL_JS),
+                    timeout=min(1.5, max(0.25, remaining)),
+                )
+                eval_errors = 0
+            except asyncio.TimeoutError:
+                eval_errors += 1
                 state = None
+            except Exception:
+                eval_errors += 1
+                state = None
+            if eval_errors >= 4:
+                raise SolveError(
+                    "page_unresponsive",
+                    f"poll evaluate failed {eval_errors} times consecutively",
+                )
             if state:
                 tok, err, hidden, box = state
                 token = tok if (tok and len(tok) > _MIN_TOKEN_LEN) else ""
@@ -871,41 +1124,27 @@ class AsyncEngine:
                 if token:
                     return token
                 if err:
-                    raise RuntimeError(f"turnstile_error: {err}")
-                # Click IMMEDIATELY when widget box appears (h > 20)
-                if (
+                    raise SolveError("turnstile_error", str(err))
+                now = time.monotonic()
+                should_click = (
                     widget_type != "invisible"
-                    and not clicked_once
                     and box[3] > 20
-                ):
-                    x, y, w, h = box
-                    if w > 15 and h > 15:
-                        try:
-                            cx = x + _CLICK_OFFSET_X
-                            cy = y + _CLICK_OFFSET_Y
-                            await page.mouse.move(cx, cy)
-                            await page.mouse.click(cx, cy)
-                        except Exception:
-                            pass
-                        clicked_once = True
+                    and clicks < _MAX_CLICKS
+                    and (clicks == 0 or (now - last_click) >= _CLICK_RETRY_S)
+                    and (deadline - now) > 0.6
+                )
+                if should_click:
+                    try:
+                        clicked = await asyncio.wait_for(
+                            self._click_turnstile(page),
+                            timeout=min(1.0, max(0.2, deadline - time.monotonic())),
+                        )
+                    except Exception:
+                        clicked = False
+                    if clicked:
+                        clicks += 1
                         last_click = time.monotonic()
-                # Re-click periodically if no token yet
-                elif (
-                    widget_type != "invisible"
-                    and clicked_once
-                    and (time.monotonic() - last_click) > _CLICK_COOLDOWN_S
-                ):
-                    x, y, w, h = box
-                    if w > 15 and h > 15:
-                        try:
-                            cx = x + _CLICK_OFFSET_X
-                            cy = y + _CLICK_OFFSET_Y
-                            await page.mouse.move(cx, cy)
-                            await page.mouse.click(cx, cy)
-                        except Exception:
-                            pass
-                        last_click = time.monotonic()
-            await asyncio.sleep(_POLL_S)
+            await asyncio.sleep(min(_POLL_S, max(0.01, deadline - time.monotonic())))
         return None
 
     # ─── Cloudflare managed challenge (cf_clearance cookie) ────────────────
@@ -939,47 +1178,65 @@ class AsyncEngine:
                 pass
 
     async def _get_challenge_session(self, proxy: Optional[str]) -> Dict[str, Any]:
-        key = f"{proxy or 'direct'}|{self._ua}"
-        async with self._challenge_sessions_lock:
-            sess = self._challenge_sessions.get(key)
-            if sess is not None:
-                try:
-                    _ = sess["ctx"].pages
-                    sess["last_used"] = time.monotonic()
-                    return sess
-                except Exception:
-                    self._challenge_sessions.pop(key, None)
+        base = f"{proxy or 'direct'}|{self._ua}"
         if self._browser is None or not self._browser.is_connected():
             await self._rebuild()
         async with self._challenge_sessions_lock:
-            sess = self._challenge_sessions.get(key)
-            if sess is not None:
+            alive: list[Dict[str, Any]] = []
+            for sess in list(self._challenge_sessions.values()):
+                if sess.get("base") != base:
+                    continue
+                try:
+                    _ = sess["ctx"].pages
+                except Exception:
+                    self._challenge_sessions.pop(sess["key"], None)
+                    continue
+                alive.append(sess)
+            if alive:
+                idle = [s for s in alive if not s["lock"].locked()]
+                if idle:
+                    sess = min(idle, key=lambda s: s["last_used"])
+                    sess["last_used"] = time.monotonic()
+                    return sess
+                if len(alive) < self._challenge_pool:
+                    return await self._new_challenge_session_locked(base, proxy)
+                # Pool saturated: hand back the least recently used slot; the
+                # caller waits on its lock under the request's own timeout.
+                sess = min(alive, key=lambda s: s["last_used"])
                 sess["last_used"] = time.monotonic()
                 return sess
-            await self._evict_challenge_session_locked()
-            if self._browser is None or not self._browser.is_connected():
-                raise RuntimeError("browser_disconnected")
-            # Native headless Chrome UA/client hints stay perfectly consistent;
-            # challenge contexts must not emulate locale or UA.
-            opts = await self._challenge_ctx_options(proxy)
-            digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:20]
-            state_path = os.path.join(self._challenge_state_dir, f"{digest}.json")
-            if os.path.isfile(state_path):
-                opts["storage_state"] = state_path
-            try:
-                ctx = await self._browser.new_context(**opts)
-            except Exception:
-                opts.pop("storage_state", None)
-                ctx = await self._browser.new_context(**opts)
-            sess = {
-                "key": key,
-                "ctx": ctx,
-                "lock": asyncio.Lock(),
-                "last_used": time.monotonic(),
-                "state_path": state_path,
-            }
-            self._challenge_sessions[key] = sess
-            return sess
+            return await self._new_challenge_session_locked(base, proxy)
+
+    async def _new_challenge_session_locked(
+        self, base: str, proxy: Optional[str],
+    ) -> Dict[str, Any]:
+        await self._evict_challenge_session_locked()
+        if self._browser is None or not self._browser.is_connected():
+            raise RuntimeError("browser_disconnected")
+        # Native headless Chrome UA/client hints stay perfectly consistent;
+        # challenge contexts must not emulate locale or UA.
+        opts = await self._challenge_ctx_options(proxy)
+        digest = hashlib.sha256(base.encode("utf-8")).hexdigest()[:20]
+        state_path = os.path.join(self._challenge_state_dir, f"{digest}.json")
+        if os.path.isfile(state_path):
+            opts["storage_state"] = state_path
+        try:
+            ctx = await self._browser.new_context(**opts)
+        except Exception:
+            opts.pop("storage_state", None)
+            ctx = await self._browser.new_context(**opts)
+        slot = sum(1 for s in self._challenge_sessions.values() if s.get("base") == base)
+        key = f"{base}#{slot}"
+        sess = {
+            "key": key,
+            "base": base,
+            "ctx": ctx,
+            "lock": asyncio.Lock(),
+            "last_used": time.monotonic(),
+            "state_path": state_path,
+        }
+        self._challenge_sessions[key] = sess
+        return sess
 
     async def _save_challenge_state(self, sess: Dict[str, Any]) -> None:
         try:
@@ -994,7 +1251,7 @@ class AsyncEngine:
             pass
 
     def _cached_clearance(self, sess: Dict[str, Any], host: str) -> Optional[list]:
-        key = (sess["key"], (host or "").lower())
+        key = (sess.get("base") or sess["key"], (host or "").lower())
         rec = self._challenge_cache.get(key)
         if rec and float(rec.get("expires", 0)) > time.time():
             return rec.get("cookies")
@@ -1017,7 +1274,7 @@ class AsyncEngine:
                 if exp > time.time():
                     expiry = exp
                 break
-        self._challenge_cache[(sess["key"], host)] = {
+        self._challenge_cache[((sess.get("base") or sess["key"]), host)] = {
             "expires": expiry,
             "cookies": list(cookies),
         }
@@ -1075,6 +1332,65 @@ class AsyncEngine:
             "elapsed_ms": elapsed_ms,
         }
 
+    async def _fast_cached_challenge(
+        self, ctx: BrowserContext, url: str, proxy: Optional[str], host: str,
+        cached_cookies: Optional[list], started: float,
+    ) -> Optional[Dict[str, Any]]:
+        """Validate a cached cf_clearance with one HTTP request, no page spin-up."""
+        if not cached_cookies or proxy:
+            # A context-bound API request cannot be routed through the
+            # per-context proxy, so proxied hosts always use the page path.
+            return None
+        headers = client_hints(self._meta)
+        try:
+            resp = await asyncio.wait_for(
+                ctx.request.get(
+                    url, headers=headers, max_redirects=10, timeout=6000,
+                ),
+                timeout=7.0,
+            )
+        except Exception:
+            return None
+        try:
+            status = int(resp.status)
+            hdrs = {str(k).lower(): v for k, v in resp.headers.items()}
+            mitigated = str(hdrs.get("cf-mitigated") or "")
+            body = await resp.text()
+            final_url = resp.url
+        except Exception:
+            return None
+        if status != 200 or mitigated.lower() == "challenge" or len(body) < 200:
+            return None
+        try:
+            cookies = await ctx.cookies()
+        except Exception:
+            return None
+        clearance = cf_clearance_value(cookies, host)
+        if not clearance:
+            return None
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        logger.info(
+            "challenge_success host=%s elapsed_ms=%d cached=True clicks=0 fast=1",
+            host, elapsed_ms,
+        )
+        payload: Dict[str, Any] = {
+            "ok": True, "status": "success", "error": None, "detail": "",
+            "url": final_url, "finalUrl": final_url, "title": "",
+            "html": body[:500_000], "httpStatus": status,
+            "cfMitigated": mitigated, "clicks": 0, "loops": 0,
+            "netErrors": [], "widget_type": "cloudflare",
+            "cookies": cookie_strings(cookies, host),
+            "cookieObjects": cookie_objects(cookies),
+            "cf_clearance": clearance,
+            "userAgent": self._ua,
+            "clientHints": headers,
+            "proxy": proxy,
+            "cached": True,
+            "elapsedMs": elapsed_ms,
+            "elapsed_ms": elapsed_ms,
+        }
+        return payload
+
     async def challenge(self, url: str, proxy: Optional[str] = None,
                         timeout: float = 30) -> Dict[str, Any]:
         if not self._started:
@@ -1125,94 +1441,123 @@ class AsyncEngine:
                         await ctx.add_cookies(cached_cookies)
                     except Exception:
                         pass
+                    fast = await self._fast_cached_challenge(
+                        ctx, url, proxy, host, cached_cookies, started,
+                    )
+                    if fast is not None:
+                        return fast
                 try:
                     pre_cookies = await ctx.cookies()
                     pre_clear = bool(cf_clearance_value(pre_cookies, host))
                 except Exception:
                     pre_clear = False
                 cached_hit = bool(cached_cookies) or pre_clear
-                page = None
-                tracker = PageTracker(url)
-                try:
-                    page = await ctx.new_page()
-                    tracker.attach(page)
-                    remaining = max(1.0, float(timeout) - (time.monotonic() - started))
-                    ch = await clear_cloudflare_challenge(
-                        page, url, remaining, tracker,
-                        cached_cookies=cached_cookies,
-                    )
-                    cookies = await ctx.cookies()
-                    clearance = cf_clearance_value(cookies, host)
-                    saw_challenge = any(
-                        str(d.get("cf_mitigated") or "").lower() == "challenge"
-                        or int(d.get("status") or 0) in (403, 503)
-                        for d in tracker.doc_responses
-                    )
-                    cleared = bool(ch.get("cleared"))
-                    error = ch.get("error") or ""
-                    detail = ch.get("detail") or ""
-                    if cleared and saw_challenge and not clearance:
-                        cleared = False
-                        error = "missing_clearance"
-                        detail = (
-                            f"page returned HTTP {ch.get('http_status')} but "
-                            "cf_clearance cookie is absent"
+                attempts = (
+                    2 if self._challenge_retry and float(timeout) >= 25.0 else 1
+                )
+                last_payload: Optional[Dict[str, Any]] = None
+                for attempt in range(attempts):
+                    remaining = float(timeout) - (time.monotonic() - started)
+                    if remaining < 4.0:
+                        break
+                    page = None
+                    tracker = PageTracker(url)
+                    try:
+                        try:
+                            page = await ctx.new_page()
+                        except Exception:
+                            await self._rebuild()
+                            sess = await self._get_challenge_session(proxy)
+                            ctx = sess["ctx"]
+                            page = await ctx.new_page()
+                        tracker.attach(page)
+                        ch = await clear_cloudflare_challenge(
+                            page, url, remaining, tracker,
+                            cached_cookies=cached_cookies if attempt == 0 else None,
                         )
-                    if cleared and clearance:
-                        self._remember_clearance(sess, cookies, host)
-                        await self._save_challenge_state(sess)
-                    elapsed_ms = int((time.monotonic() - started) * 1000)
-                    if page is not None:
+                        cookies = await ctx.cookies()
+                        clearance = cf_clearance_value(cookies, host)
+                        saw_challenge = any(
+                            str(d.get("cf_mitigated") or "").lower() == "challenge"
+                            or int(d.get("status") or 0) in (403, 503)
+                            for d in tracker.doc_responses
+                        )
+                        cleared = bool(ch.get("cleared"))
+                        error = ch.get("error") or ""
+                        detail = ch.get("detail") or ""
+                        if cleared and saw_challenge and not clearance:
+                            cleared = False
+                            error = "missing_clearance"
+                            detail = (
+                                f"page returned HTTP {ch.get('http_status')} but "
+                                "cf_clearance cookie is absent"
+                            )
+                        if cleared and clearance:
+                            self._remember_clearance(sess, cookies, host)
+                            await self._save_challenge_state(sess)
+                        elapsed_ms = int((time.monotonic() - started) * 1000)
                         material = await self._session_material(
                             page, ctx, ch.get("final_url") or url, proxy,
                             elapsed_ms, cached_hit,
                         )
-                    else:
-                        material = {
-                            "cookies": cookie_strings(cookies, host),
-                            "cookieObjects": cookie_objects(cookies),
-                            "cf_clearance": clearance,
-                            "userAgent": self._ua,
-                            "clientHints": client_hints(self._meta),
-                            "proxy": proxy, "cached": cached_hit,
-                            "elapsedMs": elapsed_ms, "elapsed_ms": elapsed_ms,
+                        final_url = ch.get("final_url") or url
+                        payload: Dict[str, Any] = {
+                            "ok": cleared,
+                            "status": "success" if cleared else "failed",
+                            "error": None if cleared else (error or "challenge_failed"),
+                            "detail": detail,
+                            "url": final_url,
+                            "finalUrl": final_url,
+                            "title": ch.get("title", ""),
+                            "html": ch.get("html", ""),
+                            "httpStatus": ch.get("http_status", 0),
+                            "cfMitigated": ch.get("cf_mitigated", ""),
+                            "clicks": ch.get("clicks", 0),
+                            "loops": ch.get("loops", 0),
+                            "netErrors": tracker.errors[:10],
+                            "widget_type": "cloudflare",
                         }
-                    final_url = ch.get("final_url") or url
-                    payload: Dict[str, Any] = {
-                        "ok": cleared,
-                        "status": "success" if cleared else "failed",
-                        "error": None if cleared else (error or "challenge_failed"),
-                        "detail": detail,
-                        "url": final_url,
-                        "finalUrl": final_url,
-                        "title": ch.get("title", ""),
-                        "html": ch.get("html", ""),
-                        "httpStatus": ch.get("http_status", 0),
-                        "cfMitigated": ch.get("cf_mitigated", ""),
-                        "clicks": ch.get("clicks", 0),
-                        "loops": ch.get("loops", 0),
-                        "netErrors": tracker.errors[:10],
-                        "widget_type": "cloudflare",
-                    }
-                    payload.update(material)
-                    if cleared:
-                        logger.info(
-                            "challenge_success host=%s elapsed_ms=%d cached=%s clicks=%d",
-                            host, elapsed_ms, cached_hit, ch.get("clicks", 0),
-                        )
-                    else:
+                        payload.update(material)
+                        if cleared:
+                            logger.info(
+                                "challenge_success host=%s elapsed_ms=%d cached=%s clicks=%d attempt=%d",
+                                host, elapsed_ms, cached_hit,
+                                ch.get("clicks", 0), attempt + 1,
+                            )
+                            return payload
                         logger.warning(
-                            "challenge_failed host=%s error=%s detail=%s",
+                            "challenge_failed host=%s error=%s detail=%s attempt=%d",
                             host, error, redact_proxy(detail, proxy)[:240],
+                            attempt + 1,
                         )
-                    return payload
-                finally:
-                    if page is not None:
-                        tracker.detach(page)
-                        try:
-                            await page.close()
-                        except Exception:
-                            pass
+                        last_payload = payload
+                        if error not in (
+                            "challenge_timeout", "missing_clearance",
+                            "challenge_clearance_loop", "challenge_failed",
+                            "cf_block_page",
+                        ):
+                            break
+                    finally:
+                        if page is not None:
+                            tracker.detach(page)
+                            try:
+                                await page.close()
+                            except Exception:
+                                pass
+                if last_payload is not None:
+                    return last_payload
+                elapsed = int((time.monotonic() - started) * 1000)
+                return {
+                    "ok": False, "status": "failed", "error": "challenge_timeout",
+                    "detail": f"timeout_s={timeout:.0f} elapsed_ms={elapsed}",
+                    "url": url, "finalUrl": url, "title": "", "html": "",
+                    "httpStatus": 0, "cfMitigated": "", "clicks": 0, "loops": 0,
+                    "netErrors": [], "widget_type": "cloudflare",
+                    "cookies": [], "cookieObjects": [], "cf_clearance": "",
+                    "userAgent": self._ua, "clientHints": client_hints(self._meta),
+                    "proxy": proxy, "cached": cached_hit,
+                    "elapsedMs": elapsed, "elapsed_ms": elapsed,
+                }
         finally:
             self._active -= 1
 
@@ -1675,9 +2020,15 @@ class AsyncEngine:
             "started": self._started,
             "inflight": len(self._inflight),
             "dedup_hits": self._dedup_hits,
+            "waiting": self._waiting,
+            "max_queue": self.max_queue,
+            "queue_timeout_s": self.queue_timeout,
+            "solve_timeout_s": self.timeout,
             "cfsolve_enabled": self.cfsolve_enabled,
             "cfsolve_ok": self._cfsolve_ok,
             "cfsolve_fail": self._cfsolve_fail,
+            "cfsolve_disabled_reason": self._cfsolve_disabled_reason,
             "challenge_sessions": len(self._challenge_sessions),
+            "challenge_pool": self._challenge_pool,
             "challenge_cached": len(self._challenge_cache),
         }
