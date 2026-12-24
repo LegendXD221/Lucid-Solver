@@ -274,6 +274,10 @@ class AsyncEngine:
         self._free: Optional[asyncio.Queue] = None
         self._start_lock = asyncio.Lock()
         self._rebuild_lock = asyncio.Lock()
+        self._last_rebuild = 0.0
+        max_conc = max(1, int(os.getenv("MAX_CONCURRENT_SOLVES", "2")))
+        self.max_concurrent = max_conc
+        self._solve_sem = asyncio.Semaphore(max_conc)
         self._started = False
         self._ua: str = DEFAULT_UA
         self._meta: Dict[str, Any] = {}
@@ -318,9 +322,9 @@ class AsyncEngine:
                 self._free.put_nowait(slot)
             self._started = True
             logger.info(
-                "engine_started pool=%d chrome=%s headless=%s display=%s sys=%s",
-                self.pool_size, version, self.headless, os.getenv("DISPLAY", ""),
-                _sys_stats(),
+                "engine_started pool=%d conc=%d chrome=%s headless=%s display=%s sys=%s",
+                self.pool_size, self.max_concurrent, version, self.headless,
+                os.getenv("DISPLAY", ""), _sys_stats(),
             )
 
     async def stop(self) -> None:
@@ -514,10 +518,12 @@ class AsyncEngine:
     async def _reset_slot(self, slot: _Slot, warm: bool = True) -> None:
         if self._browser is None or not self._browser.is_connected():
             await self._rebuild(force=True)
+            if slot.ctx is None or slot.page is None:
+                raise RuntimeError("slot_missing_after_rebuild")
             return
         old_ctx = slot.ctx
-        # Close the old context before opening a new one: a struggling browser
-        # can otherwise stall new_context behind the old renderer's load.
+        slot.ctx = None
+        slot.page = None
         if old_ctx is not None:
             try:
                 await asyncio.wait_for(old_ctx.close(), timeout=1.5)
@@ -525,8 +531,6 @@ class AsyncEngine:
                 task = asyncio.create_task(self._reap_context(old_ctx, delay=0.2))
                 self._reap_tasks.add(task)
                 task.add_done_callback(self._reap_tasks.discard)
-        slot.ctx = None
-        slot.page = None
         ctx, page = await asyncio.wait_for(self._open_context(None), timeout=8.0)
         slot.ctx, slot.page = ctx, page
         slot.solves = 0
@@ -534,52 +538,82 @@ class AsyncEngine:
             await self._warm_slot(slot)
 
     async def _rebuild(self, force: bool = False) -> None:
-        """Relaunch Chrome after a crash or wedged renderer, reusing slot objects."""
+        """Relaunch Chrome after a crash or wedged renderer, reusing slot objects.
+
+        Coalesces concurrent requests: if another task completed a rebuild
+        after this caller decided it needed one, reuse that fresh browser.
+        """
+        requested_at = time.monotonic()
         async with self._rebuild_lock:
             if (
-                not force
-                and self._browser is not None
+                self._browser is not None
                 and self._browser.is_connected()
+                and (not force or self._last_rebuild >= requested_at)
             ):
                 return
             logger.warning("engine_rebuild browser relaunch force=%s", force)
             await self._drop_challenge_sessions()
             for slot in self._slots:
-                ctx = slot.ctx
                 slot.ctx = None
                 slot.page = None
-                if ctx is not None:
-                    try:
-                        await asyncio.wait_for(ctx.close(), timeout=1.0)
-                    except Exception:
-                        pass
             if self._browser is not None:
                 try:
-                    await asyncio.wait_for(self._browser.close(), timeout=4.0)
-                except Exception:
-                    pass
+                    await asyncio.wait_for(self._browser.close(), timeout=5.0)
+                except Exception as exc:
+                    logger.warning(
+                        "engine_rebuild_close_browser_failed: %s %s",
+                        type(exc).__name__, str(exc)[:80],
+                    )
                 self._browser = None
             if self._pw is not None:
                 try:
-                    await asyncio.wait_for(self._pw.stop(), timeout=4.0)
-                except Exception:
-                    pass
+                    await asyncio.wait_for(self._pw.stop(), timeout=5.0)
+                except Exception as exc:
+                    logger.warning(
+                        "engine_rebuild_stop_pw_failed: %s %s",
+                        type(exc).__name__, str(exc)[:80],
+                    )
                 self._pw = None
-            self._pw = await async_playwright().start()
-            self._browser = await self._launch()
-            version = self._browser.version or "159.0.0.0"
-            self._ua, self._meta = _ua_from_version(version)
-            for slot in self._slots:
-                ctx, page = await asyncio.wait_for(
-                    self._open_context(None), timeout=10.0,
+            try:
+                self._pw = await asyncio.wait_for(
+                    async_playwright().start(), timeout=15.0,
                 )
-                slot.ctx, slot.page = ctx, page
-                slot.solves = 0
-            await asyncio.gather(
-                *(self._warm_slot(slot) for slot in self._slots),
-                return_exceptions=True,
-            )
-            logger.info("engine_rebuilt slots=%d sys=%s", len(self._slots), _sys_stats())
+                self._browser = await asyncio.wait_for(
+                    self._launch(), timeout=25.0,
+                )
+                version = self._browser.version or "159.0.0.0"
+                self._ua, self._meta = _ua_from_version(version)
+                for slot in self._slots:
+                    ctx, page = await asyncio.wait_for(
+                        self._open_context(None), timeout=12.0,
+                    )
+                    slot.ctx, slot.page = ctx, page
+                    slot.solves = 0
+                await asyncio.gather(
+                    *(self._warm_slot(slot) for slot in self._slots),
+                    return_exceptions=True,
+                )
+                self._last_rebuild = time.monotonic()
+                logger.info(
+                    "engine_rebuilt slots=%d sys=%s", len(self._slots), _sys_stats(),
+                )
+            except Exception:
+                for slot in self._slots:
+                    slot.ctx = None
+                    slot.page = None
+                if self._browser is not None:
+                    try:
+                        await asyncio.wait_for(self._browser.close(), timeout=3.0)
+                    except Exception:
+                        pass
+                    self._browser = None
+                if self._pw is not None:
+                    try:
+                        await asyncio.wait_for(self._pw.stop(), timeout=3.0)
+                    except Exception:
+                        pass
+                    self._pw = None
+                raise
 
     # ─── Request-based solver (cfsolve) ───────────────────────────────────
     async def _solve_cfsolve(
@@ -832,6 +866,26 @@ class AsyncEngine:
                     )
                     return result
 
+        return await self._solve_browser(
+            url, sitekey, proxy, widget_type, action, cdata,
+            theme, size, language, appearance, execution, started,
+        )
+
+    async def _solve_browser(
+        self,
+        url: str,
+        sitekey: str,
+        proxy: Optional[str],
+        widget_type: str,
+        action: Optional[str],
+        cdata: Optional[str],
+        theme: str,
+        size: str,
+        language: str,
+        appearance: Optional[str],
+        execution: Optional[str],
+        started: float,
+    ) -> Dict[str, Any]:
         if not self._started:
             await self.start()
         assert self._free is not None
@@ -849,176 +903,216 @@ class AsyncEngine:
                 extra={"solver": "browser", "error_code": "queue_full"},
             ).to_dict()
         self._waiting += 1
+        slot_acquired = False
+        sem_acquired = False
         try:
-            slot = await asyncio.wait_for(self._free.get(), timeout=self.queue_timeout)
-        except asyncio.TimeoutError:
+            try:
+                await asyncio.wait_for(
+                    self._solve_sem.acquire(), timeout=self.queue_timeout,
+                )
+                sem_acquired = True
+            except asyncio.TimeoutError:
+                elapsed_ms = int((time.monotonic() - started) * 1000)
+                return SolveResult(
+                    token=None,
+                    elapsed_ms=elapsed_ms,
+                    useragent=self._ua,
+                    status="failed",
+                    attempts=0,
+                    proxy_used=proxy,
+                    widget_type=widget_type,
+                    error=f"queue_timeout: no browser available within {self.queue_timeout:.0f}s",
+                    extra={"solver": "browser", "error_code": "queue_timeout"},
+                ).to_dict()
+            try:
+                slot = await asyncio.wait_for(self._free.get(), timeout=self.queue_timeout)
+                slot_acquired = True
+            except asyncio.TimeoutError:
+                elapsed_ms = int((time.monotonic() - started) * 1000)
+                return SolveResult(
+                    token=None,
+                    elapsed_ms=elapsed_ms,
+                    useragent=self._ua,
+                    status="failed",
+                    attempts=0,
+                    proxy_used=proxy,
+                    widget_type=widget_type,
+                    error=f"queue_timeout: no browser available within {self.queue_timeout:.0f}s",
+                    extra={"solver": "browser", "error_code": "queue_timeout"},
+                ).to_dict()
+        finally:
+            self._waiting -= 1
+            if sem_acquired and not slot_acquired:
+                self._solve_sem.release()
+
+        try:
+            last_error: Optional[str] = None
+            last_code: str = "unknown"
+            last_stack: str = ""
+            last_ua: Optional[str] = None
+            deadline = started + max(1.0, self.timeout)
+            self._active += 1
+            slot_released = False
+            try:
+                for attempt in range(1, self.max_retries + 1):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.25:
+                        last_code = "solve_timeout"
+                        last_error = f"solve_timeout: exceeded {self.timeout:.1f}s budget"
+                        break
+                    try:
+                        token, ua = await asyncio.wait_for(
+                            self._solve_once(
+                                slot, url, sitekey, proxy, widget_type, action, cdata,
+                                theme, size, language, appearance, execution,
+                                timeout=remaining,
+                            ),
+                            timeout=remaining + 0.2,
+                        )
+                        elapsed_ms = int((time.monotonic() - started) * 1000)
+                        slot.solves += 1
+                        logger.info(
+                            "solve_success attempt=%d elapsed_ms=%d", attempt, elapsed_ms,
+                        )
+                        result = SolveResult(
+                            token=token,
+                            elapsed_ms=elapsed_ms,
+                            useragent=ua,
+                            status="success",
+                            attempts=attempt,
+                            proxy_used=proxy,
+                            widget_type=widget_type,
+                            extra={"solver": "browser"},
+                        ).to_dict()
+                        self._cache.put(
+                            sitekey, url, widget_type, token, ua, elapsed_ms,
+                            action, cdata,
+                        )
+                        return result
+                    except Exception as exc:
+                        last_ua = self._ua
+                        if isinstance(exc, SolveError):
+                            last_code, last_error = exc.code, str(exc)
+                        elif isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+                            last_code = "solve_timeout"
+                            last_error = f"solve_timeout: exceeded {self.timeout:.1f}s budget"
+                        else:
+                            raw = str(exc)
+                            if any(tok in raw for tok in (
+                                "Target page, context or browser has been closed",
+                                "Browser closed",
+                                "browser has been closed",
+                                "Target closed",
+                            )):
+                                last_code = "browser_crashed"
+                            else:
+                                last_code = type(exc).__name__
+                            last_error = f"{type(exc).__name__}: {raw[:240]}"
+                            last_stack = "".join(traceback.format_exception(
+                                type(exc), exc, exc.__traceback__,
+                            ))[-3000:]
+                            logger.error(
+                                "solve_exception code=%s error=%s stack=%s",
+                                last_code, last_error[:200], last_stack[-1200:],
+                            )
+                        logger.warning(
+                            "solve_attempt_failed %d code=%s error=%s",
+                            attempt, last_code, last_error[:160],
+                        )
+                        # Never hold the HTTP response on browser recovery: recycle
+                        # the slot in a detached task and release it when clean.
+                        retry_ready = False
+                        if attempt < self.max_retries and deadline - time.monotonic() > 1.0 and not proxy:
+                            reset_budget = min(4.0, max(0.3, deadline - time.monotonic() - 0.3))
+                            try:
+                                await asyncio.wait_for(
+                                    self._reset_slot(slot, warm=False), timeout=reset_budget,
+                                )
+                                retry_ready = True
+                            except Exception as reset_exc:
+                                logger.warning(
+                                    "solve_retry_reset_failed: %s", type(reset_exc).__name__,
+                                )
+                        if retry_ready:
+                            continue
+                        if not proxy:
+                            slot_released = True
+                            self._spawn_slot_recycle(slot)
+                        else:
+                            break
+            finally:
+                if not slot_released:
+                    if self.recycle_every and slot.solves >= self.recycle_every and not proxy:
+                        try:
+                            await asyncio.wait_for(
+                                self._reset_slot(slot, warm=False), timeout=2.0,
+                            )
+                        except Exception as recycle_exc:
+                            logger.warning(
+                                "slot_recycle_failed: %s", str(recycle_exc)[:100],
+                            )
+                    self._active -= 1
+                    assert self._free is not None
+                    self._free.put_nowait(slot)
+                else:
+                    self._active -= 1
+
             elapsed_ms = int((time.monotonic() - started) * 1000)
+            logger.error(
+                "solve_failed elapsed_ms=%d code=%s error=%s",
+                elapsed_ms, last_code, last_error,
+            )
+            extra: Dict[str, Any] = {
+                "solver": "browser",
+                "error_code": last_code,
+            }
+            if last_stack:
+                extra["stack"] = last_stack
             return SolveResult(
                 token=None,
                 elapsed_ms=elapsed_ms,
-                useragent=self._ua,
+                useragent=last_ua or self._ua,
                 status="failed",
-                attempts=0,
+                attempts=self.max_retries if last_code != "solve_timeout" else 1,
+                error=last_error,
                 proxy_used=proxy,
                 widget_type=widget_type,
-                error=f"queue_timeout: no browser available within {self.queue_timeout:.0f}s",
-                extra={"solver": "browser", "error_code": "queue_timeout"},
+                extra=extra,
             ).to_dict()
         finally:
-            self._waiting -= 1
-
-        last_error: Optional[str] = None
-        last_code: str = "unknown"
-        last_stack: str = ""
-        last_ua: Optional[str] = None
-        deadline = started + max(1.0, self.timeout)
-        self._active += 1
-        slot_released = False
-        try:
-            for attempt in range(1, self.max_retries + 1):
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.25:
-                    last_code = "solve_timeout"
-                    last_error = f"solve_timeout: exceeded {self.timeout:.1f}s budget"
-                    break
-                try:
-                    token, ua = await asyncio.wait_for(
-                        self._solve_once(
-                            slot, url, sitekey, proxy, widget_type, action, cdata,
-                            theme, size, language, appearance, execution,
-                            timeout=remaining,
-                        ),
-                        timeout=remaining + 0.2,
-                    )
-                    elapsed_ms = int((time.monotonic() - started) * 1000)
-                    slot.solves += 1
-                    logger.info(
-                        "solve_success attempt=%d elapsed_ms=%d", attempt, elapsed_ms,
-                    )
-                    result = SolveResult(
-                        token=token,
-                        elapsed_ms=elapsed_ms,
-                        useragent=ua,
-                        status="success",
-                        attempts=attempt,
-                        proxy_used=proxy,
-                        widget_type=widget_type,
-                        extra={"solver": "browser"},
-                    ).to_dict()
-                    self._cache.put(
-                        sitekey, url, widget_type, token, ua, elapsed_ms,
-                        action, cdata,
-                    )
-                    return result
-                except Exception as exc:
-                    last_ua = self._ua
-                    if isinstance(exc, SolveError):
-                        last_code, last_error = exc.code, str(exc)
-                    elif isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
-                        last_code = "solve_timeout"
-                        last_error = f"solve_timeout: exceeded {self.timeout:.1f}s budget"
-                    else:
-                        raw = str(exc)
-                        if any(tok in raw for tok in (
-                            "Target page, context or browser has been closed",
-                            "Browser closed",
-                            "browser has been closed",
-                            "Target closed",
-                        )):
-                            last_code = "browser_crashed"
-                        else:
-                            last_code = type(exc).__name__
-                        last_error = f"{type(exc).__name__}: {raw[:240]}"
-                        last_stack = "".join(traceback.format_exception(
-                            type(exc), exc, exc.__traceback__,
-                        ))[-3000:]
-                        logger.error(
-                            "solve_exception code=%s error=%s stack=%s",
-                            last_code, last_error[:200], last_stack[-1200:],
-                        )
-                    logger.warning(
-                        "solve_attempt_failed %d code=%s error=%s",
-                        attempt, last_code, last_error[:160],
-                    )
-                    # Never hold the HTTP response on browser recovery: recycle
-                    # the slot in a detached task and release it when clean.
-                    retry_ready = False
-                    if attempt < self.max_retries and deadline - time.monotonic() > 1.0 and not proxy:
-                        reset_budget = min(4.0, max(0.3, deadline - time.monotonic() - 0.3))
-                        try:
-                            await asyncio.wait_for(
-                                self._reset_slot(slot, warm=False), timeout=reset_budget,
-                            )
-                            retry_ready = True
-                        except Exception as reset_exc:
-                            logger.warning(
-                                "solve_retry_reset_failed: %s", type(reset_exc).__name__,
-                            )
-                    if retry_ready:
-                        continue
-                    if not proxy:
-                        slot_released = True
-                        self._spawn_slot_recycle(slot)
-                    else:
-                        break
-        finally:
-            if not slot_released:
-                if self.recycle_every and slot.solves >= self.recycle_every and not proxy:
-                    try:
-                        await asyncio.wait_for(
-                            self._reset_slot(slot, warm=False), timeout=2.0,
-                        )
-                    except Exception as recycle_exc:
-                        logger.warning(
-                            "slot_recycle_failed: %s", str(recycle_exc)[:100],
-                        )
-                self._active -= 1
-                assert self._free is not None
-                self._free.put_nowait(slot)
-            else:
-                self._active -= 1
-
-        elapsed_ms = int((time.monotonic() - started) * 1000)
-        logger.error(
-            "solve_failed elapsed_ms=%d code=%s error=%s",
-            elapsed_ms, last_code, last_error,
-        )
-        extra: Dict[str, Any] = {
-            "solver": "browser",
-            "error_code": last_code,
-        }
-        if last_stack:
-            extra["stack"] = last_stack
-        return SolveResult(
-            token=None,
-            elapsed_ms=elapsed_ms,
-            useragent=last_ua or self._ua,
-            status="failed",
-            attempts=self.max_retries if last_code != "solve_timeout" else 1,
-            error=last_error,
-            proxy_used=proxy,
-            widget_type=widget_type,
-            extra=extra,
-        ).to_dict()
+            self._solve_sem.release()
 
     def _spawn_slot_recycle(self, slot: _Slot) -> None:
         task = asyncio.create_task(self._recycle_slot(slot))
         self._reap_tasks.add(task)
         task.add_done_callback(self._reap_tasks.discard)
 
+    def _slot_healthy(self, slot: _Slot) -> bool:
+        try:
+            return (
+                slot.ctx is not None
+                and slot.page is not None
+                and not slot.page.is_closed()
+                and self._browser is not None
+                and self._browser.is_connected()
+            )
+        except Exception:
+            return False
+
     async def _recycle_slot(self, slot: _Slot) -> None:
         healthy = False
         try:
-            for attempt in range(1, 3):
+            for attempt in (1, 2):
                 try:
                     if self._browser is None or not self._browser.is_connected():
-                        await asyncio.wait_for(self._rebuild(force=True), timeout=25.0)
+                        await self._rebuild(force=True)
                     else:
                         await asyncio.wait_for(
-                            self._reset_slot(slot, warm=False), timeout=12.0,
+                            self._reset_slot(slot, warm=False), timeout=14.0,
                         )
-                    healthy = True
-                    break
+                    if self._slot_healthy(slot):
+                        healthy = True
+                        break
                 except Exception as attempt_exc:
                     logger.warning(
                         "slot_recycle_attempt_failed slot=%d attempt=%d: %s %s",
@@ -1026,9 +1120,7 @@ class AsyncEngine:
                         str(attempt_exc)[:100],
                     )
                     try:
-                        await asyncio.wait_for(self._rebuild(force=True), timeout=25.0)
-                        healthy = True
-                        break
+                        await self._rebuild(force=True)
                     except Exception as rebuild_exc:
                         logger.error(
                             "slot_recycle_rebuild_failed slot=%d: %s %s",
@@ -1036,12 +1128,14 @@ class AsyncEngine:
                             str(rebuild_exc)[:100],
                         )
                         await asyncio.sleep(0.5)
+                        continue
+                    if self._slot_healthy(slot):
+                        healthy = True
+                        break
         finally:
             if healthy and self._free is not None:
                 self._free.put_nowait(slot)
             elif self._free is not None:
-                # Keep the slot out of rotation until the browser is healthy;
-                # retry in the background so no solve gets a poisoned page.
                 retry = asyncio.create_task(self._recover_slot(slot))
                 self._reap_tasks.add(retry)
                 retry.add_done_callback(self._reap_tasks.discard)
@@ -1050,15 +1144,16 @@ class AsyncEngine:
         while True:
             try:
                 if self._browser is None or not self._browser.is_connected():
-                    await asyncio.wait_for(self._rebuild(force=True), timeout=25.0)
+                    await self._rebuild(force=True)
                 else:
                     await asyncio.wait_for(
-                        self._reset_slot(slot, warm=False), timeout=12.0,
+                        self._reset_slot(slot, warm=False), timeout=14.0,
                     )
-                logger.info("slot_recovered slot=%d", slot.idx)
-                if self._free is not None:
-                    self._free.put_nowait(slot)
-                return
+                if self._slot_healthy(slot):
+                    logger.info("slot_recovered slot=%d", slot.idx)
+                    if self._free is not None:
+                        self._free.put_nowait(slot)
+                    return
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -1066,6 +1161,19 @@ class AsyncEngine:
                     "slot_recover_retry slot=%d: %s %s",
                     slot.idx, type(exc).__name__, str(exc)[:100],
                 )
+                try:
+                    await self._rebuild(force=True)
+                    if self._slot_healthy(slot):
+                        logger.info("slot_recovered slot=%d", slot.idx)
+                        if self._free is not None:
+                            self._free.put_nowait(slot)
+                        return
+                except Exception as rebuild_exc:
+                    logger.warning(
+                        "slot_recover_rebuild_failed slot=%d: %s %s",
+                        slot.idx, type(rebuild_exc).__name__,
+                        str(rebuild_exc)[:100],
+                    )
                 await asyncio.sleep(1.0)
 
     async def _solve_once(
@@ -1425,7 +1533,7 @@ class AsyncEngine:
             sessions = []
         for sess in sessions:
             try:
-                await sess["ctx"].close()
+                await asyncio.wait_for(sess["ctx"].close(), timeout=1.5)
             except Exception:
                 pass
 
