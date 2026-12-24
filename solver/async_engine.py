@@ -320,7 +320,7 @@ class AsyncEngine:
         args = [
             "--no-sandbox",
             "--disable-dev-shm-usage",
-            "--window-size=1280,800",
+            "--window-size=520,320",
             "--disable-blink-features=AutomationControlled",
             # Xvfb has no GPU. Mesa's llvmpipe through ANGLE GL gives a
             # realistic OpenGL 4.6 WebGL2 context; SwiftShader reports a
@@ -364,7 +364,7 @@ class AsyncEngine:
         opts: Dict[str, Any] = {
             "ignore_https_errors": True,
             "screen": {"width": 1920, "height": 1080},
-            "viewport": {"width": 1280, "height": 800},
+            "viewport": {"width": 480, "height": 260},
         }
         if proxy:
             p = BrowserLauncher.parse_proxy(proxy)
@@ -388,7 +388,7 @@ class AsyncEngine:
         # browser UA/client hints, default locale, no UA override.
         opts: Dict[str, Any] = {
             "ignore_https_errors": True,
-            "viewport": {"width": 1280, "height": 800},
+            "viewport": {"width": 480, "height": 260},
         }
         if proxy:
             p = BrowserLauncher.parse_proxy(proxy)
@@ -458,6 +458,9 @@ class AsyncEngine:
             await slot.page.route(_WARM_RE, _handle)
             try:
                 await slot.page.goto(_WARM_URL, wait_until="load", timeout=8000)
+                await slot.page.wait_for_function(
+                    "() => document.title === 'ready'", timeout=5000,
+                )
             finally:
                 try:
                     await slot.page.unroute(_WARM_RE, _handle)
