@@ -953,6 +953,7 @@ class AsyncEngine:
             deadline = started + max(1.0, self.timeout)
             self._active += 1
             slot_released = False
+            solve_ok = False
             try:
                 for attempt in range(1, self.max_retries + 1):
                     remaining = deadline - time.monotonic()
@@ -974,6 +975,7 @@ class AsyncEngine:
                         logger.info(
                             "solve_success attempt=%d elapsed_ms=%d", attempt, elapsed_ms,
                         )
+                        solve_ok = True
                         result = SolveResult(
                             token=token,
                             elapsed_ms=elapsed_ms,
@@ -1023,7 +1025,7 @@ class AsyncEngine:
                         # the slot in a detached task and release it when clean.
                         retry_ready = False
                         if attempt < self.max_retries and deadline - time.monotonic() > 1.0 and not proxy:
-                            reset_budget = min(4.0, max(0.3, deadline - time.monotonic() - 0.3))
+                            reset_budget = min(12.0, max(0.3, deadline - time.monotonic() - 0.3))
                             try:
                                 await asyncio.wait_for(
                                     self._reset_slot(slot, warm=False), timeout=reset_budget,
@@ -1035,27 +1037,27 @@ class AsyncEngine:
                                 )
                         if retry_ready:
                             continue
-                        if not proxy:
-                            slot_released = True
-                            self._spawn_slot_recycle(slot)
-                        else:
-                            break
+                        break
             finally:
                 if not slot_released:
-                    if self.recycle_every and slot.solves >= self.recycle_every and not proxy:
-                        try:
-                            await asyncio.wait_for(
-                                self._reset_slot(slot, warm=False), timeout=2.0,
-                            )
-                        except Exception as recycle_exc:
-                            logger.warning(
-                                "slot_recycle_failed: %s", str(recycle_exc)[:100],
-                            )
-                    self._active -= 1
-                    assert self._free is not None
-                    self._free.put_nowait(slot)
-                else:
-                    self._active -= 1
+                    if not proxy and (not solve_ok or not self._slot_healthy(slot)):
+                        # Failed solves leave stale routes/DOM/error state, and
+                        # a timed-out reset can leave slot.page=None. Recycle in
+                        # the background so a poisoned slot never hits the queue.
+                        self._spawn_slot_recycle(slot)
+                    else:
+                        if self.recycle_every and slot.solves >= self.recycle_every and not proxy:
+                            try:
+                                await asyncio.wait_for(
+                                    self._reset_slot(slot, warm=False), timeout=2.0,
+                                )
+                            except Exception as recycle_exc:
+                                logger.warning(
+                                    "slot_recycle_failed: %s", str(recycle_exc)[:100],
+                                )
+                        assert self._free is not None
+                        self._free.put_nowait(slot)
+                self._active -= 1
 
             elapsed_ms = int((time.monotonic() - started) * 1000)
             logger.error(
