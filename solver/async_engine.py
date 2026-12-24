@@ -1097,7 +1097,8 @@ class AsyncEngine:
 
     async def _poll_token(self, page: Page, widget_type: str,
                           timeout: float) -> Optional[str]:
-        deadline = time.monotonic() + max(0.2, timeout)
+        _poll_started = time.monotonic()
+        deadline = _poll_started + max(0.2, timeout)
         last_click = 0.0
         clicks = 0
         eval_errors = 0
@@ -1150,6 +1151,10 @@ class AsyncEngine:
                     if clicked:
                         clicks += 1
                         last_click = time.monotonic()
+                        logger.info(
+                            "solve_click n=%d at_ms=%d", clicks,
+                            int((last_click - _poll_started) * 1000),
+                        )
             await asyncio.sleep(min(_POLL_S, max(0.01, deadline - time.monotonic())))
         return None
 
