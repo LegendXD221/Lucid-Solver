@@ -103,7 +103,7 @@ _POLL_JS = """() => {
     let box = [0, 0, 0, 0];
     const el = document.querySelector('#cf-turnstile');
     if (el) { const r = el.getBoundingClientRect(); box = [r.x, r.y, r.width, r.height]; }
-    return [tok, err, hid, box];
+    return [tok, err, hid, box, Math.round(performance.now())];
 }"""
 
 _HC_POLL_JS = """() => {
@@ -1021,6 +1021,25 @@ class AsyncEngine:
             remaining = max(0.3, (t0 + budget) - time.monotonic())
             token = await self._poll_token(page, widget_type, remaining)
             t_token = time.monotonic()
+            try:
+                res = await asyncio.wait_for(page.evaluate("""() => {
+                    const nav = performance.getEntriesByType('navigation')[0];
+                    const rs = performance.getEntriesByType('resource').map(e => ({
+                        n: String(e.name).replace(/^https?:\/\//, '').slice(0, 100),
+                        dur: Math.round(e.duration), start: Math.round(e.startTime),
+                        size: e.transferSize || 0,
+                    }));
+                    rs.sort((a, b) => b.dur - a.dur);
+                    return JSON.stringify({
+                        page_ms: Math.round(performance.now()),
+                        dcl: nav ? Math.round(nav.domContentLoadedEventEnd) : -1,
+                        load: nav ? Math.round(nav.loadEventEnd) : -1,
+                        rs: rs.slice(0, 12),
+                    });
+                }"""), timeout=1.0)
+                logger.info("solve_resources %s", str(res)[:1400])
+            except Exception:
+                pass
             logger.info(
                 "solve_timing goto=%dms token=%dms total=%dms budget=%dms",
                 int((t_goto - t0) * 1000),
@@ -1127,7 +1146,8 @@ class AsyncEngine:
                     f"poll evaluate failed {eval_errors} times consecutively",
                 )
             if state:
-                tok, err, hidden, box = state
+                tok, err, hidden, box = state[0], state[1], state[2], state[3]
+                page_ms = state[4] if len(state) > 4 else 0
                 token = tok if (tok and len(tok) > _MIN_TOKEN_LEN) else ""
                 if not token and hidden and len(hidden) > _MIN_TOKEN_LEN:
                     token = hidden
@@ -1155,8 +1175,9 @@ class AsyncEngine:
                         clicks += 1
                         last_click = time.monotonic()
                         logger.info(
-                            "solve_click n=%d at_ms=%d", clicks,
-                            int((last_click - _poll_started) * 1000),
+                            "solve_click n=%d at_ms=%d page_ms=%d box=%.0fx%.0f", clicks,
+                            int((last_click - _poll_started) * 1000), page_ms,
+                            box[2], box[3],
                         )
             await asyncio.sleep(min(_POLL_S, max(0.01, deadline - time.monotonic())))
         return None
