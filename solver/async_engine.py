@@ -358,7 +358,7 @@ class AsyncEngine:
         args = [
             "--no-sandbox",
             "--disable-dev-shm-usage",
-            "--window-size=520,320",
+            "--window-size=1280,800",
             "--disable-blink-features=AutomationControlled",
             # Xvfb has no GPU. Mesa's llvmpipe through ANGLE GL gives a
             # realistic OpenGL 4.6 WebGL2 context; SwiftShader reports a
@@ -402,7 +402,7 @@ class AsyncEngine:
         opts: Dict[str, Any] = {
             "ignore_https_errors": True,
             "screen": {"width": 1920, "height": 1080},
-            "viewport": {"width": 480, "height": 260},
+            "viewport": {"width": 1280, "height": 800},
         }
         if proxy:
             p = BrowserLauncher.parse_proxy(proxy)
@@ -426,7 +426,7 @@ class AsyncEngine:
         # browser UA/client hints, default locale, no UA override.
         opts: Dict[str, Any] = {
             "ignore_https_errors": True,
-            "viewport": {"width": 480, "height": 260},
+            "viewport": {"width": 1280, "height": 800},
         }
         if proxy:
             p = BrowserLauncher.parse_proxy(proxy)
