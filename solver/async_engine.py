@@ -161,6 +161,37 @@ def _sys_stats() -> Dict[str, Any]:
         out["procs"] = sum(1 for n in os.listdir("/proc") if n.isdigit())
     except Exception:
         pass
+    try:
+        with open("/sys/fs/cgroup/cpu.max", "r", encoding="utf-8") as fh:
+            out["cpu_max"] = fh.read().strip()
+    except Exception:
+        pass
+    try:
+        stat: Dict[str, int] = {}
+        with open("/sys/fs/cgroup/cpu.stat", "r", encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) == 2 and parts[0] in (
+                    "usage_usec", "nr_periods", "nr_throttled", "throttled_usec",
+                ):
+                    stat[parts[0]] = int(parts[1])
+        out["cpu_stat"] = stat
+    except Exception:
+        pass
+    try:
+        chrome = 0
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            try:
+                with open(f"/proc/{name}/comm", "r", encoding="utf-8") as fh:
+                    if fh.read().strip().lower().startswith("chrome"):
+                        chrome += 1
+            except OSError:
+                pass
+        out["chrome_procs"] = chrome
+    except Exception:
+        pass
     return out
 
 
