@@ -131,6 +131,39 @@ def _cf_ipv4() -> Optional[str]:
         return None
 
 
+def _sys_stats() -> Dict[str, Any]:
+    """Cheap host/cgroup pressure snapshot for diagnosing slow solves."""
+    out: Dict[str, Any] = {}
+    try:
+        out["load"] = [round(x, 1) for x in os.getloadavg()]
+    except Exception:
+        pass
+    try:
+        mi: Dict[str, int] = {}
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:") or line.startswith("MemAvailable:"):
+                    k, v = line.split(":", 1)
+                    mi[k] = int(v.split()[0]) // 1024
+        out["mem_mb"] = mi
+    except Exception:
+        pass
+    for key, path in (
+        ("cg_mem_mb", "/sys/fs/cgroup/memory.current"),
+        ("cg_peak_mb", "/sys/fs/cgroup/memory.peak"),
+    ):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                out[key] = int(fh.read().strip()) // (1024 * 1024)
+        except Exception:
+            pass
+    try:
+        out["procs"] = sum(1 for n in os.listdir("/proc") if n.isdigit())
+    except Exception:
+        pass
+    return out
+
+
 def _ua_from_version(version: str) -> Tuple[str, Dict[str, Any]]:
     """Build UA string + client-hint metadata matching the real Chrome build."""
     major = (version or "159").split(".", 1)[0]
@@ -285,8 +318,9 @@ class AsyncEngine:
                 self._free.put_nowait(slot)
             self._started = True
             logger.info(
-                "engine_started pool=%d chrome=%s headless=%s display=%s",
+                "engine_started pool=%d chrome=%s headless=%s display=%s sys=%s",
                 self.pool_size, version, self.headless, os.getenv("DISPLAY", ""),
+                _sys_stats(),
             )
 
     async def stop(self) -> None:
@@ -479,53 +513,73 @@ class AsyncEngine:
 
     async def _reset_slot(self, slot: _Slot, warm: bool = True) -> None:
         if self._browser is None or not self._browser.is_connected():
-            await self._rebuild()
+            await self._rebuild(force=True)
             return
         old_ctx = slot.ctx
+        # Close the old context before opening a new one: a struggling browser
+        # can otherwise stall new_context behind the old renderer's load.
+        if old_ctx is not None:
+            try:
+                await asyncio.wait_for(old_ctx.close(), timeout=1.5)
+            except Exception:
+                task = asyncio.create_task(self._reap_context(old_ctx, delay=0.2))
+                self._reap_tasks.add(task)
+                task.add_done_callback(self._reap_tasks.discard)
+        slot.ctx = None
+        slot.page = None
         ctx, page = await asyncio.wait_for(self._open_context(None), timeout=8.0)
         slot.ctx, slot.page = ctx, page
         slot.solves = 0
-        try:
-            await asyncio.wait_for(old_ctx.close(), timeout=0.5)
-        except Exception:
-            # A pegged renderer can stall CDP close; reap it off the request path.
-            task = asyncio.create_task(self._reap_context(old_ctx, delay=0.5))
-            self._reap_tasks.add(task)
-            task.add_done_callback(self._reap_tasks.discard)
         if warm:
             await self._warm_slot(slot)
 
-    async def _rebuild(self) -> None:
-        """Relaunch Chrome after a crash, reusing slot objects."""
+    async def _rebuild(self, force: bool = False) -> None:
+        """Relaunch Chrome after a crash or wedged renderer, reusing slot objects."""
         async with self._rebuild_lock:
-            if self._browser is not None and self._browser.is_connected():
+            if (
+                not force
+                and self._browser is not None
+                and self._browser.is_connected()
+            ):
                 return
-            logger.warning("engine_rebuild browser crashed")
+            logger.warning("engine_rebuild browser relaunch force=%s", force)
             await self._drop_challenge_sessions()
             for slot in self._slots:
-                try:
-                    await slot.ctx.close()
-                except Exception:
-                    pass
+                ctx = slot.ctx
+                slot.ctx = None
+                slot.page = None
+                if ctx is not None:
+                    try:
+                        await asyncio.wait_for(ctx.close(), timeout=1.0)
+                    except Exception:
+                        pass
             if self._browser is not None:
                 try:
-                    await self._browser.close()
+                    await asyncio.wait_for(self._browser.close(), timeout=4.0)
                 except Exception:
                     pass
+                self._browser = None
             if self._pw is not None:
                 try:
-                    await self._pw.stop()
+                    await asyncio.wait_for(self._pw.stop(), timeout=4.0)
                 except Exception:
                     pass
+                self._pw = None
             self._pw = await async_playwright().start()
             self._browser = await self._launch()
             version = self._browser.version or "159.0.0.0"
             self._ua, self._meta = _ua_from_version(version)
             for slot in self._slots:
-                ctx, page = await self._open_context(None)
+                ctx, page = await asyncio.wait_for(
+                    self._open_context(None), timeout=10.0,
+                )
                 slot.ctx, slot.page = ctx, page
                 slot.solves = 0
-                await self._warm_slot(slot)
+            await asyncio.gather(
+                *(self._warm_slot(slot) for slot in self._slots),
+                return_exceptions=True,
+            )
+            logger.info("engine_rebuilt slots=%d sys=%s", len(self._slots), _sys_stats())
 
     # ─── Request-based solver (cfsolve) ───────────────────────────────────
     async def _solve_cfsolve(
@@ -953,29 +1007,66 @@ class AsyncEngine:
         task.add_done_callback(self._reap_tasks.discard)
 
     async def _recycle_slot(self, slot: _Slot) -> None:
+        healthy = False
         try:
-            for _ in range(2):
+            for attempt in range(1, 3):
                 try:
                     if self._browser is None or not self._browser.is_connected():
-                        await asyncio.wait_for(self._rebuild(), timeout=15)
+                        await asyncio.wait_for(self._rebuild(force=True), timeout=25.0)
                     else:
                         await asyncio.wait_for(
-                            self._reset_slot(slot, warm=False), timeout=10.0,
+                            self._reset_slot(slot, warm=False), timeout=12.0,
                         )
+                    healthy = True
                     break
                 except Exception as attempt_exc:
                     logger.warning(
-                        "slot_recycle_attempt_failed: %s %s",
-                        type(attempt_exc).__name__, str(attempt_exc)[:100],
+                        "slot_recycle_attempt_failed slot=%d attempt=%d: %s %s",
+                        slot.idx, attempt, type(attempt_exc).__name__,
+                        str(attempt_exc)[:100],
                     )
-                    await asyncio.sleep(0.2)
-            else:
-                await asyncio.wait_for(self._rebuild(), timeout=15)
-        except Exception as exc:
-            logger.error("slot_recycle_failed: %s", str(exc)[:120])
+                    try:
+                        await asyncio.wait_for(self._rebuild(force=True), timeout=25.0)
+                        healthy = True
+                        break
+                    except Exception as rebuild_exc:
+                        logger.error(
+                            "slot_recycle_rebuild_failed slot=%d: %s %s",
+                            slot.idx, type(rebuild_exc).__name__,
+                            str(rebuild_exc)[:100],
+                        )
+                        await asyncio.sleep(0.5)
         finally:
-            if self._free is not None:
+            if healthy and self._free is not None:
                 self._free.put_nowait(slot)
+            elif self._free is not None:
+                # Keep the slot out of rotation until the browser is healthy;
+                # retry in the background so no solve gets a poisoned page.
+                retry = asyncio.create_task(self._recover_slot(slot))
+                self._reap_tasks.add(retry)
+                retry.add_done_callback(self._reap_tasks.discard)
+
+    async def _recover_slot(self, slot: _Slot) -> None:
+        while True:
+            try:
+                if self._browser is None or not self._browser.is_connected():
+                    await asyncio.wait_for(self._rebuild(force=True), timeout=25.0)
+                else:
+                    await asyncio.wait_for(
+                        self._reset_slot(slot, warm=False), timeout=12.0,
+                    )
+                logger.info("slot_recovered slot=%d", slot.idx)
+                if self._free is not None:
+                    self._free.put_nowait(slot)
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "slot_recover_retry slot=%d: %s %s",
+                    slot.idx, type(exc).__name__, str(exc)[:100],
+                )
+                await asyncio.sleep(1.0)
 
     async def _solve_once(
         self, slot: _Slot, url: str, sitekey: str, proxy: Optional[str],
@@ -1063,7 +1154,8 @@ class AsyncEngine:
             except Exception:
                 if net_on:
                     await self._log_page_diag(
-                        page, "poll_error", console_msgs, time.monotonic() - t0,
+                        slot.idx, page, "poll_error", console_msgs,
+                        time.monotonic() - t0,
                     )
                 raise
             t_token = time.monotonic()
@@ -1107,7 +1199,8 @@ class AsyncEngine:
             except Exception:
                 pass
             logger.info(
-                "solve_timing goto=%dms token=%dms total=%dms budget=%dms",
+                "solve_timing slot=%d goto=%dms token=%dms total=%dms budget=%dms",
+                slot.idx,
                 int((t_goto - t0) * 1000),
                 int((t_token - t_goto) * 1000),
                 int((t_token - t0) * 1000),
@@ -1116,7 +1209,8 @@ class AsyncEngine:
             if not token:
                 if net_on:
                     await self._log_page_diag(
-                        page, "token_empty", console_msgs, time.monotonic() - t0,
+                        slot.idx, page, "token_empty", console_msgs,
+                        time.monotonic() - t0,
                     )
                 raise SolveError(
                     "token_empty_after_wait",
@@ -1193,7 +1287,8 @@ class AsyncEngine:
             return False
 
     async def _log_page_diag(
-        self, page: Page, reason: str, console_msgs: List[str], elapsed: float,
+        self, slot_idx: int, page: Page, reason: str,
+        console_msgs: List[str], elapsed: float,
     ) -> None:
         """Log browser/WebGL/widget state when a Turnstile attempt stalls."""
         try:
@@ -1242,14 +1337,18 @@ class AsyncEngine:
                         pass
                     fr_info.append(entry)
             logger.info(
-                "solve_diag reason=%s elapsed_ms=%d info=%s frames=%s console=%s",
-                reason, int(elapsed * 1000),
+                "solve_diag slot=%d reason=%s elapsed_ms=%d sys=%s info=%s frames=%s console=%s",
+                slot_idx, reason, int(elapsed * 1000),
+                json.dumps(_sys_stats(), ensure_ascii=False),
                 json.dumps(info, ensure_ascii=False)[:700],
                 json.dumps(fr_info, ensure_ascii=False)[:500],
                 json.dumps(console_msgs[-6:], ensure_ascii=False)[:500],
             )
         except Exception as exc:
-            logger.info("solve_diag reason=%s failed=%s", reason, type(exc).__name__)
+            logger.info(
+                "solve_diag slot=%d reason=%s failed=%s",
+                slot_idx, reason, type(exc).__name__,
+            )
 
     async def _poll_token(self, page: Page, widget_type: str,
                           timeout: float) -> Optional[str]:
