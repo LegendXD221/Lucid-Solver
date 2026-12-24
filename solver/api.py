@@ -481,6 +481,12 @@ def create_app() -> FastAPI:
                 "status": response.status_code,
                 "dur_ms": dur_ms,
                 "client": request.client.host if request.client else None,
+                "client_ip": (
+                    request.headers.get("cf-connecting-ip")
+                    or (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+                    or (request.client.host if request.client else None)
+                ),
+                "ua": (request.headers.get("user-agent") or "")[:90],
             },
         )
         return response

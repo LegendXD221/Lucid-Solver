@@ -1005,6 +1005,31 @@ class AsyncEngine:
             except Exception:
                 pass
 
+        net_on = env_bool("NET_LOG", False)
+        net_hooks = []
+        net_done = []
+        net_seen = {}
+        net_started = time.monotonic()
+        if net_on:
+            def _net_req(req):
+                net_seen[id(req)] = (time.monotonic(), req.url, req.resource_type, req.method, req)
+            def _net_fin(req):
+                st = net_seen.pop(id(req), None)
+                if st:
+                    net_done.append((st[0], time.monotonic(), st[1], st[2], st[3], req, None))
+            def _net_fail(req):
+                fail = ""
+                try:
+                    fail = str(req.failure or "")[:80]
+                except Exception:
+                    pass
+                st = net_seen.pop(id(req), None)
+                if st:
+                    net_done.append((st[0], time.monotonic(), st[1], st[2], st[3], req, fail))
+            net_hooks = [("request", _net_req), ("requestfinished", _net_fin), ("requestfailed", _net_fail)]
+            for ev, cb in net_hooks:
+                page.on(ev, cb)
+
         try:
             await page.route(pattern, _fulfill)
             try:
@@ -1021,6 +1046,26 @@ class AsyncEngine:
             remaining = max(0.3, (t0 + budget) - time.monotonic())
             token = await self._poll_token(page, widget_type, remaining)
             t_token = time.monotonic()
+            if net_on:
+                try:
+                    items = []
+                    for st, en, url, kind, method, req, fail in net_done:
+                        status = None
+                        if fail is None:
+                            try:
+                                resp = await asyncio.wait_for(req.response(), timeout=0.2)
+                                status = resp.status if resp else None
+                            except Exception:
+                                status = None
+                        items.append({
+                            "u": url.replace("https://", "").replace("http://", "")[:110],
+                            "k": kind, "s": round((st - net_started) * 1000),
+                            "d": round((en - st) * 1000), "st": status, "f": fail,
+                        })
+                    items.sort(key=lambda x: x["d"], reverse=True)
+                    logger.info("solve_net %s", json.dumps(items[:16])[:1600])
+                except Exception:
+                    pass
             try:
                 res = await asyncio.wait_for(page.evaluate("""() => {
                     const nav = performance.getEntriesByType('navigation')[0];
@@ -1058,6 +1103,11 @@ class AsyncEngine:
                 pass
             return token, self._ua
         finally:
+            for ev, cb in net_hooks:
+                try:
+                    page.remove_listener(ev, cb)
+                except Exception:
+                    pass
             # On failure the slot is reset (fresh context) or the ephemeral
             # context closed, so unroute only needs to run on the success path.
             if ephemeral is not None:
