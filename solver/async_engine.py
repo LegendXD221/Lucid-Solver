@@ -86,8 +86,8 @@ _WARM_URL = "https://example.com/__warm__"
 _WARM_HTML = (
     '<!DOCTYPE html><html><head><meta charset="utf-8"><title>warm</title>'
     '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js'
-    '?onload=__tsWarm" async defer></script>'
-    '<script>function __tsWarm(){document.title="ready";}</script>'
+    '?onload=__tsLoad" async defer></script>'
+    '<script>function __tsLoad(){document.title="ready";}</script>'
     '</head><body></body></html>'
 )
 _WARM_RE = re.compile(r"^https://example\.com/__warm__$")
