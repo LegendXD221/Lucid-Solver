@@ -75,7 +75,8 @@ class SolveError(RuntimeError):
 _POLL_S = max(0.02, int(os.getenv("POLL_MS", "80")) / 1000.0)
 _HC_POLL_S = max(0.01, int(os.getenv("HC_POLL_MS", "30")) / 1000.0)
 _CLICK_RETRY_S = max(0.5, float(os.getenv("CLICK_RETRY_S", "2.0")))
-_MAX_CLICKS = max(1, int(os.getenv("MAX_CLICKS", "2")))
+_CLICK_ENABLED = os.getenv("CLICK_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
+_MAX_CLICKS = max(0, int(os.getenv("MAX_CLICKS", "2"))) if _CLICK_ENABLED else 0
 _MIN_TOKEN_LEN = 20
 _CLICK_OFFSET_X = 30
 _CLICK_OFFSET_Y = 34
