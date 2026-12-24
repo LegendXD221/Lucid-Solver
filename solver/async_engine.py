@@ -320,7 +320,7 @@ class AsyncEngine:
         args = [
             "--no-sandbox",
             "--disable-dev-shm-usage",
-            "--window-size=520,320",
+            "--window-size=1280,800",
             "--disable-blink-features=AutomationControlled",
             # Xvfb has no GPU. Mesa's llvmpipe through ANGLE GL gives a
             # realistic OpenGL 4.6 WebGL2 context; SwiftShader reports a
@@ -364,7 +364,7 @@ class AsyncEngine:
         opts: Dict[str, Any] = {
             "ignore_https_errors": True,
             "screen": {"width": 1920, "height": 1080},
-            "viewport": {"width": 480, "height": 260},
+            "viewport": {"width": 1280, "height": 800},
         }
         if proxy:
             p = BrowserLauncher.parse_proxy(proxy)
@@ -388,7 +388,7 @@ class AsyncEngine:
         # browser UA/client hints, default locale, no UA override.
         opts: Dict[str, Any] = {
             "ignore_https_errors": True,
-            "viewport": {"width": 480, "height": 260},
+            "viewport": {"width": 1280, "height": 800},
         }
         if proxy:
             p = BrowserLauncher.parse_proxy(proxy)
@@ -482,7 +482,7 @@ class AsyncEngine:
             await self._rebuild()
             return
         old_ctx = slot.ctx
-        ctx, page = await asyncio.wait_for(self._open_context(None), timeout=3.0)
+        ctx, page = await asyncio.wait_for(self._open_context(None), timeout=8.0)
         slot.ctx, slot.page = ctx, page
         slot.solves = 0
         try:
@@ -888,13 +888,19 @@ class AsyncEngine:
                     )
                     # Never hold the HTTP response on browser recovery: recycle
                     # the slot in a detached task and release it when clean.
+                    retry_ready = False
                     if attempt < self.max_retries and deadline - time.monotonic() > 1.0 and not proxy:
+                        reset_budget = min(4.0, max(0.3, deadline - time.monotonic() - 0.3))
                         try:
                             await asyncio.wait_for(
-                                self._reset_slot(slot, warm=False), timeout=1.0,
+                                self._reset_slot(slot, warm=False), timeout=reset_budget,
                             )
-                        except Exception:
-                            pass
+                            retry_ready = True
+                        except Exception as reset_exc:
+                            logger.warning(
+                                "solve_retry_reset_failed: %s", type(reset_exc).__name__,
+                            )
+                    if retry_ready:
                         continue
                     if not proxy:
                         slot_released = True
@@ -954,12 +960,13 @@ class AsyncEngine:
                         await asyncio.wait_for(self._rebuild(), timeout=15)
                     else:
                         await asyncio.wait_for(
-                            self._reset_slot(slot, warm=False), timeout=4.0,
+                            self._reset_slot(slot, warm=False), timeout=10.0,
                         )
                     break
                 except Exception as attempt_exc:
                     logger.warning(
-                        "slot_recycle_attempt_failed: %s", str(attempt_exc)[:100],
+                        "slot_recycle_attempt_failed: %s %s",
+                        type(attempt_exc).__name__, str(attempt_exc)[:100],
                     )
                     await asyncio.sleep(0.2)
             else:
@@ -1010,6 +1017,7 @@ class AsyncEngine:
         net_done = []
         net_seen = {}
         net_started = time.monotonic()
+        console_msgs = []
         if net_on:
             def _net_req(req):
                 net_seen[id(req)] = (time.monotonic(), req.url, req.resource_type, req.method, req)
@@ -1026,7 +1034,13 @@ class AsyncEngine:
                 st = net_seen.pop(id(req), None)
                 if st:
                     net_done.append((st[0], time.monotonic(), st[1], st[2], st[3], req, fail))
-            net_hooks = [("request", _net_req), ("requestfinished", _net_fin), ("requestfailed", _net_fail)]
+            def _console_ev(msg):
+                try:
+                    if msg.type in ("error", "warning") and len(console_msgs) < 20:
+                        console_msgs.append(f"{msg.type}:{str(msg.text)[:140]}")
+                except Exception:
+                    pass
+            net_hooks = [("request", _net_req), ("requestfinished", _net_fin), ("requestfailed", _net_fail), ("console", _console_ev)]
             for ev, cb in net_hooks:
                 page.on(ev, cb)
 
@@ -1044,7 +1058,14 @@ class AsyncEngine:
                 raise
             t_goto = time.monotonic()
             remaining = max(0.3, (t0 + budget) - time.monotonic())
-            token = await self._poll_token(page, widget_type, remaining)
+            try:
+                token = await self._poll_token(page, widget_type, remaining)
+            except Exception:
+                if net_on:
+                    await self._log_page_diag(
+                        page, "poll_error", console_msgs, time.monotonic() - t0,
+                    )
+                raise
             t_token = time.monotonic()
             if net_on:
                 try:
@@ -1093,6 +1114,10 @@ class AsyncEngine:
                 int(budget * 1000),
             )
             if not token:
+                if net_on:
+                    await self._log_page_diag(
+                        page, "token_empty", console_msgs, time.monotonic() - t0,
+                    )
                 raise SolveError(
                     "token_empty_after_wait",
                     f"no token within {budget:.1f}s",
@@ -1166,6 +1191,65 @@ class AsyncEngine:
             return True
         except Exception:
             return False
+
+    async def _log_page_diag(
+        self, page: Page, reason: str, console_msgs: List[str], elapsed: float,
+    ) -> None:
+        """Log browser/WebGL/widget state when a Turnstile attempt stalls."""
+        try:
+            info = await asyncio.wait_for(page.evaluate("""() => {
+                let gl = null, vend = '', rend = '';
+                try {
+                    const c = document.createElement('canvas');
+                    gl = c.getContext('webgl2') || c.getContext('webgl');
+                    if (gl) {
+                        const ex = gl.getExtension('WEBGL_debug_renderer_info');
+                        if (ex) {
+                            vend = gl.getParameter(ex.UNMASKED_VENDOR_WEBGL);
+                            rend = gl.getParameter(ex.UNMASKED_RENDERER_WEBGL);
+                        }
+                    }
+                } catch (e) {}
+                const el = document.querySelector('#cf-turnstile');
+                const r = el ? el.getBoundingClientRect() : null;
+                const frames = Array.from(document.querySelectorAll('iframe')).map(f => ({
+                    src: String(f.src || '').slice(0, 80),
+                    w: f.offsetWidth, h: f.offsetHeight,
+                }));
+                return {
+                    w: innerWidth, h: innerHeight, href: location.href.slice(0, 90),
+                    ready: !!window.__tsReady,
+                    err: document.documentElement.getAttribute('data-ts-err'),
+                    box: r ? [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)] : null,
+                    frames: frames, gl: (vend + '|' + rend).slice(0, 120),
+                };
+            }"""), timeout=0.7)
+            fr_info = []
+            for fr in list(page.frames)[:4]:
+                if "challenges.cloudflare.com" in (fr.url or ""):
+                    entry = {"u": (fr.url or "")[:80]}
+                    try:
+                        txt = await asyncio.wait_for(
+                            fr.evaluate(
+                                "() => String(document.body ? document.body.innerText : '')"
+                                ".trim().slice(0, 180)"
+                            ),
+                            timeout=0.5,
+                        )
+                        if txt:
+                            entry["t"] = txt
+                    except Exception:
+                        pass
+                    fr_info.append(entry)
+            logger.info(
+                "solve_diag reason=%s elapsed_ms=%d info=%s frames=%s console=%s",
+                reason, int(elapsed * 1000),
+                json.dumps(info, ensure_ascii=False)[:700],
+                json.dumps(fr_info, ensure_ascii=False)[:500],
+                json.dumps(console_msgs[-6:], ensure_ascii=False)[:500],
+            )
+        except Exception as exc:
+            logger.info("solve_diag reason=%s failed=%s", reason, type(exc).__name__)
 
     async def _poll_token(self, page: Page, widget_type: str,
                           timeout: float) -> Optional[str]:
