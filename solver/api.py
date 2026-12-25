@@ -204,14 +204,15 @@ async def _fill_page_meta(
     url: str, proxy: Optional[str], action: Optional[str],
     cdata: Optional[str],
 ) -> tuple[Optional[str], Optional[str]]:
-    """Fill missing Turnstile action/cdata from the page's live attributes.
+    """Refresh Turnstile action/cdata from the page's live attributes.
 
-    A fresh page GET may rotate cData server-side, so when we fetch we prefer
-    the fetched values for any field we filled and use them for both fields
-    when present.
+    Sites that generate a fresh ``data-cdata`` on every GET invalidate any
+    value scraped earlier, so a token rendered with the caller's cached value
+    is rejected by the site's verify endpoint even though Cloudflare issued
+    it.  The live page values therefore win for any attribute present; values
+    supplied by the caller remain the fallback when the page cannot be read
+    or does not declare that attribute.
     """
-    if action is not None and cdata is not None:
-        return action, cdata
     meta = await fetch_page_meta(url, proxy)
     if meta.get("action") is not None:
         action = meta["action"]

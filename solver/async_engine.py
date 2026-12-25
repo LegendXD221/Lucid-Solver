@@ -74,12 +74,16 @@ class SolveError(RuntimeError):
 # 80ms cuts event-loop + browser overhead without adding perceptible latency.
 _POLL_S = max(0.02, int(os.getenv("POLL_MS", "80")) / 1000.0)
 _HC_POLL_S = max(0.01, int(os.getenv("HC_POLL_MS", "30")) / 1000.0)
-_CLICK_RETRY_S = max(0.5, float(os.getenv("CLICK_RETRY_S", "2.0")))
+_CLICK_RETRY_S = max(0.1, float(os.getenv("CLICK_RETRY_S", "0.4")))
 _CLICK_ENABLED = os.getenv("CLICK_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
-_MAX_CLICKS = max(0, int(os.getenv("MAX_CLICKS", "2"))) if _CLICK_ENABLED else 0
+# Keep retrying until the token arrives or the solve budget expires; early
+# clicks can land before the challenge iframe is interactive.
+_MAX_CLICKS = max(1, int(os.getenv("MAX_CLICKS", "80"))) if _CLICK_ENABLED else 0
 _MIN_TOKEN_LEN = 20
 _CLICK_OFFSET_X = 30
 _CLICK_OFFSET_Y = 34
+_FIRST_CLICK_S = max(0.0, float(os.getenv("FIRST_CLICK_S", "0.1")))
+_STATE_POLL_S = max(5.0, _POLL_S * 60.0)
 
 # ─── Warm-up (load api.js once per context) ────────────────────────────────
 _WARM_URL = "https://example.com/__warm__"
@@ -317,6 +321,7 @@ class AsyncEngine:
         self._dedup_hits = 0
         self._active = 0
         self._reap_tasks: set[asyncio.Task] = set()
+        self._token_states: Dict[int, Dict[str, Any]] = {}
         self._last_mem_check = 0.0
         # Cloudflare challenge / work.ink persistent contexts, pooled per proxy+UA.
         # A single shared context serialises every challenge request; a small
@@ -397,6 +402,11 @@ class AsyncEngine:
             "--ignore-gpu-blocklist",
             "--use-gl=angle",
             "--use-angle=gl",
+            # Compositing every frame through llvmpipe burns 1-3 CPU-seconds
+            # per challenge on this 1.46-core cgroup.  Software compositing
+            # keeps the ANGLE/llvmpipe WebGL2 context intact and cuts GPU
+            # process cost to near zero without changing the WebGL renderer.
+            "--disable-gpu-compositing",
         ]
         extra = os.getenv("EXTRA_ARGS", "").strip()
         if extra:
@@ -484,7 +494,42 @@ class AsyncEngine:
         # itself detectable (plugins becomes a plain Array, WebGL2 mismatches)
         # and caused Turnstile 600010 on real sitekeys.
         page = await ctx.new_page()
+        await self._install_token_report(page)
         return ctx, page
+
+    async def _install_token_report(self, page: Page) -> None:
+        """Expose a binding the Turnstile callback fires on token issuance.
+
+        Polling DOM state through evaluate can stall for seconds while the
+        renderer main thread is busy; the binding wakes the solver directly.
+        """
+        loop = asyncio.get_running_loop()
+        state: Dict[str, Any] = {"token": "", "error": "", "event": None}
+        self._token_states[id(page)] = state
+
+        def _on_report(source, value) -> None:
+            if not isinstance(value, str) or not value:
+                return
+            if value.startswith("error:") or value in ("expired", "timeout", "unsupported"):
+                state["error"] = value
+            elif len(value) > _MIN_TOKEN_LEN:
+                state["token"] = value
+            else:
+                return
+            ev = state.get("event")
+            if ev is not None:
+                try:
+                    loop.call_soon_threadsafe(ev.set)
+                except Exception:
+                    pass
+
+        try:
+            await page.expose_binding("__tsReport", _on_report)
+        except Exception as exc:
+            logger.warning(
+                "expose_token_binding_failed: %s %s",
+                type(exc).__name__, str(exc)[:120],
+            )
 
     async def _apply_ua_override(self, ctx: BrowserContext, page: Page,
                                  locale: str = "en-US") -> None:
@@ -549,24 +594,28 @@ class AsyncEngine:
     async def _reset_slot(self, slot: _Slot, warm: bool = True) -> None:
         if self._browser is None or not self._browser.is_connected():
             await self._rebuild(force=True)
-            if slot.ctx is None or slot.page is None:
-                raise RuntimeError("slot_missing_after_rebuild")
-            return
-        old_ctx = slot.ctx
-        slot.ctx = None
-        slot.page = None
-        if old_ctx is not None:
-            try:
-                await asyncio.wait_for(old_ctx.close(), timeout=1.5)
-            except Exception:
-                task = asyncio.create_task(self._reap_context(old_ctx, delay=0.2))
-                self._reap_tasks.add(task)
-                task.add_done_callback(self._reap_tasks.discard)
-        ctx, page = await asyncio.wait_for(self._open_context(None), timeout=8.0)
-        slot.ctx, slot.page = ctx, page
-        slot.solves = 0
-        if warm:
-            await self._warm_slot(slot)
+            if self._slot_healthy(slot):
+                return
+        # Serialize with _rebuild and other lifecycle mutations. A slot being
+        # reset is never in the free queue, so this is the only writer.
+        async with self._rebuild_lock:
+            if self._browser is None or not self._browser.is_connected():
+                raise RuntimeError("browser_disconnected")
+            old_ctx = slot.ctx
+            slot.ctx = None
+            slot.page = None
+            if old_ctx is not None:
+                try:
+                    await asyncio.wait_for(old_ctx.close(), timeout=1.5)
+                except Exception:
+                    task = asyncio.create_task(self._reap_context(old_ctx, delay=0.2))
+                    self._reap_tasks.add(task)
+                    task.add_done_callback(self._reap_tasks.discard)
+            ctx, page = await asyncio.wait_for(self._open_context(None), timeout=8.0)
+            slot.ctx, slot.page = ctx, page
+            slot.solves = 0
+            if warm:
+                await self._warm_slot(slot)
 
     async def _rebuild(self, force: bool = False) -> None:
         """Relaunch Chrome after a crash or wedged renderer, reusing slot objects.
@@ -986,6 +1035,17 @@ class AsyncEngine:
             slot_released = False
             solve_ok = False
             try:
+                if proxy is None and not self._slot_healthy(slot):
+                    try:
+                        await asyncio.wait_for(
+                            self._reset_slot(slot, warm=False),
+                            timeout=min(10.0, max(0.5, deadline - time.monotonic())),
+                        )
+                    except Exception as prep_exc:
+                        logger.warning(
+                            "slot_prep_reset_failed slot=%d: %s %s",
+                            slot.idx, type(prep_exc).__name__, str(prep_exc)[:100],
+                        )
                 for attempt in range(1, self.max_retries + 1):
                     remaining = deadline - time.monotonic()
                     if remaining <= 0.25:
@@ -1071,13 +1131,20 @@ class AsyncEngine:
                         break
             finally:
                 if not slot_released:
+                    slot_released = True
                     if not proxy and (not solve_ok or not self._slot_healthy(slot)):
                         # Failed solves leave stale routes/DOM/error state, and
                         # a timed-out reset can leave slot.page=None. Recycle in
                         # the background so a poisoned slot never hits the queue.
                         self._spawn_slot_recycle(slot)
+                    elif proxy:
+                        assert self._free is not None
+                        if self._slot_healthy(slot):
+                            self._free.put_nowait(slot)
+                        else:
+                            self._spawn_slot_recycle(slot)
                     else:
-                        if self.recycle_every and slot.solves >= self.recycle_every and not proxy:
+                        if self.recycle_every and slot.solves >= self.recycle_every:
                             try:
                                 await asyncio.wait_for(
                                     self._reset_slot(slot, warm=False), timeout=2.0,
@@ -1087,7 +1154,10 @@ class AsyncEngine:
                                     "slot_recycle_failed: %s", str(recycle_exc)[:100],
                                 )
                         assert self._free is not None
-                        self._free.put_nowait(slot)
+                        if self._slot_healthy(slot):
+                            self._free.put_nowait(slot)
+                        else:
+                            self._spawn_slot_recycle(slot)
                 self._active -= 1
 
             elapsed_ms = int((time.monotonic() - started) * 1000)
@@ -1230,6 +1300,17 @@ class AsyncEngine:
             ephemeral = ctx
         else:
             page = slot.page
+            if slot.ctx is None or page is None:
+                raise SolveError("slot_invalid", "slot has no live page")
+            try:
+                if page.is_closed():
+                    raise SolveError("slot_invalid", "slot page is closed")
+            except SolveError:
+                raise
+            except Exception as exc:
+                raise SolveError(
+                    "slot_invalid", f"slot page unavailable: {type(exc).__name__}"
+                ) from exc
 
         pattern = re.compile(
             r"^" + re.escape(url.rstrip("/")) + r"/?(?:\?.*)?$"
@@ -1320,25 +1401,6 @@ class AsyncEngine:
                     logger.info("solve_net %s", json.dumps(items[:16])[:1600])
                 except Exception:
                     pass
-            try:
-                res = await asyncio.wait_for(page.evaluate("""() => {
-                    const nav = performance.getEntriesByType('navigation')[0];
-                    const rs = performance.getEntriesByType('resource').map(e => ({
-                        n: String(e.name).replace(/^https?:\/\//, '').slice(0, 100),
-                        dur: Math.round(e.duration), start: Math.round(e.startTime),
-                        size: e.transferSize || 0,
-                    }));
-                    rs.sort((a, b) => b.dur - a.dur);
-                    return JSON.stringify({
-                        page_ms: Math.round(performance.now()),
-                        dcl: nav ? Math.round(nav.domContentLoadedEventEnd) : -1,
-                        load: nav ? Math.round(nav.loadEventEnd) : -1,
-                        rs: rs.slice(0, 12),
-                    });
-                }"""), timeout=1.0)
-                logger.info("solve_resources %s", str(res)[:1400])
-            except Exception:
-                pass
             logger.info(
                 "solve_timing slot=%d goto=%dms token=%dms total=%dms budget=%dms",
                 slot.idx,
@@ -1361,6 +1423,15 @@ class AsyncEngine:
                 await asyncio.wait_for(page.unroute(pattern, _fulfill), timeout=0.5)
             except Exception:
                 pass
+            if ephemeral is None:
+                # Unload the challenge page so its widget timers/rAF stop
+                # burning the 1.46-CPU cgroup quota while the slot is idle.
+                try:
+                    await asyncio.wait_for(
+                        page.goto("about:blank", wait_until="commit"), timeout=1.0,
+                    )
+                except Exception:
+                    pass
             return token, self._ua
         finally:
             for ev, cb in net_hooks:
@@ -1376,52 +1447,38 @@ class AsyncEngine:
                 except Exception:
                     pass
 
-    async def _click_turnstile(self, page: Page) -> bool:
-        """Click the real checkbox inside the Turnstile frame, else the widget box."""
-        for frame in page.frames:
-            if "challenges.cloudflare.com" not in (frame.url or ""):
-                continue
+    async def _click_turnstile(
+        self, page: Page, box: Optional[Any] = None,
+    ) -> bool:
+        """Click the Turnstile checkbox through the widget box coordinates.
+
+        Cross-origin frame queries can block for seconds while the renderer
+        main thread runs the challenge; real mouse events at the widget's
+        checkbox offset are immediate and do not depend on frame access.
+        """
+        if box is None:
             try:
-                el = await asyncio.wait_for(
-                    frame.query_selector("input[type=checkbox]"), timeout=0.4,
+                box = await asyncio.wait_for(
+                    page.evaluate(
+                        """() => {
+                            const el = document.querySelector('#cf-turnstile');
+                            if (!el) return [0, 0, 0, 0];
+                            const r = el.getBoundingClientRect();
+                            return [r.x, r.y, r.width, r.height];
+                        }"""
+                    ),
+                    timeout=0.5,
                 )
-                box = await asyncio.wait_for(el.bounding_box(), timeout=0.4) if el else None
             except Exception:
-                box = None
-            if box and box.get("width", 0) > 5 and box.get("height", 0) > 5:
-                cx = box["x"] + box["width"] / 2.0
-                cy = box["y"] + box["height"] / 2.0
-                try:
-                    await page.mouse.move(cx - 16, cy - 7, steps=4)
-                    await page.mouse.move(cx, cy, steps=4)
-                    await page.mouse.click(cx, cy)
-                    return True
-                except Exception:
-                    return False
-        try:
-            box = await asyncio.wait_for(
-                page.evaluate(
-                    """() => {
-                        const el = document.querySelector('#cf-turnstile');
-                        if (!el) return [0, 0, 0, 0];
-                        const r = el.getBoundingClientRect();
-                        return [r.x, r.y, r.width, r.height];
-                    }"""
-                ),
-                timeout=0.5,
-            )
-        except Exception:
-            return False
+                return False
         if not (isinstance(box, (list, tuple)) and len(box) == 4):
             return False
-        x, y, w, h = box
+        x, y, w, h = (float(v) for v in box)
         if w <= 15 or h <= 20:
             return False
         cx = x + min(_CLICK_OFFSET_X, w * 0.5)
         cy = y + min(_CLICK_OFFSET_Y, h * 0.5)
         try:
-            await page.mouse.move(cx - 12, cy - 5, steps=4)
-            await page.mouse.move(cx, cy, steps=4)
             await page.mouse.click(cx, cy)
             return True
         except Exception:
@@ -1495,66 +1552,136 @@ class AsyncEngine:
                           timeout: float) -> Optional[str]:
         _poll_started = time.monotonic()
         deadline = _poll_started + max(0.2, timeout)
-        last_click = 0.0
+        token_state = self._token_states.get(id(page))
+        ev: Optional[asyncio.Event] = None
+        if token_state is not None:
+            token_state["token"] = ""
+            token_state["error"] = ""
+            ev = asyncio.Event()
+            token_state["event"] = ev
+        # Our own rendered template lays the widget out at the body margin;
+        # this fallback box keeps clicks flowing until the live box lands.
+        box_holder: Dict[str, Any] = {"box": [8.0, 8.0, 300.0, 69.0]}
         clicks = 0
-        eval_errors = 0
-        while time.monotonic() < deadline:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
+        stop = asyncio.Event()
+        can_click = widget_type != "invisible" and _MAX_CLICKS > 0
+
+        async def _click_loop() -> None:
+            nonlocal clicks
             try:
-                state = await asyncio.wait_for(
-                    page.evaluate(_POLL_JS),
-                    timeout=min(1.5, max(0.25, remaining)),
-                )
-                eval_errors = 0
-            except asyncio.TimeoutError:
-                eval_errors += 1
-                state = None
-            except Exception:
-                eval_errors += 1
-                state = None
-            if eval_errors >= 4:
-                raise SolveError(
-                    "page_unresponsive",
-                    f"poll evaluate failed {eval_errors} times consecutively",
-                )
-            if state:
-                tok, err, hidden, box = state[0], state[1], state[2], state[3]
-                page_ms = state[4] if len(state) > 4 else 0
-                token = tok if (tok and len(tok) > _MIN_TOKEN_LEN) else ""
-                if not token and hidden and len(hidden) > _MIN_TOKEN_LEN:
-                    token = hidden
-                if token:
-                    return token
-                if err:
-                    raise SolveError("turnstile_error", str(err))
-                now = time.monotonic()
-                should_click = (
-                    widget_type != "invisible"
-                    and box[3] > 20
-                    and clicks < _MAX_CLICKS
-                    and (clicks == 0 or (now - last_click) >= _CLICK_RETRY_S)
-                    and (deadline - now) > 0.6
-                )
-                if should_click:
+                if _FIRST_CLICK_S > 0:
                     try:
-                        clicked = await asyncio.wait_for(
-                            self._click_turnstile(page),
-                            timeout=min(1.0, max(0.2, deadline - time.monotonic())),
-                        )
-                    except Exception:
-                        clicked = False
-                    if clicked:
-                        clicks += 1
-                        last_click = time.monotonic()
-                        logger.info(
-                            "solve_click n=%d at_ms=%d page_ms=%d box=%.0fx%.0f", clicks,
-                            int((last_click - _poll_started) * 1000), page_ms,
-                            box[2], box[3],
-                        )
-            await asyncio.sleep(min(_POLL_S, max(0.01, deadline - time.monotonic())))
-        return None
+                        await asyncio.wait_for(stop.wait(), timeout=_FIRST_CLICK_S)
+                        return
+                    except asyncio.TimeoutError:
+                        pass
+                while (
+                    can_click
+                    and not stop.is_set()
+                    and clicks < _MAX_CLICKS
+                    and time.monotonic() < deadline - 0.5
+                ):
+                    x, y, w, h = box_holder["box"]
+                    if w > 15 and h > 20:
+                        cx = x + min(_CLICK_OFFSET_X, w * 0.5)
+                        cy = y + min(_CLICK_OFFSET_Y, h * 0.5)
+                        try:
+                            await asyncio.wait_for(page.mouse.click(cx, cy), timeout=5.0)
+                            clicks += 1
+                            if clicks <= 3 or clicks % 5 == 0:
+                                logger.info(
+                                    "solve_click n=%d at_ms=%d box=%.0fx%.0f",
+                                    clicks,
+                                    int((time.monotonic() - _poll_started) * 1000),
+                                    w, h,
+                                )
+                        except Exception:
+                            pass
+                    wait_s = min(
+                        _CLICK_RETRY_S,
+                        max(0.01, deadline - time.monotonic() - 0.5),
+                    )
+                    if wait_s <= 0.011:
+                        return
+                    try:
+                        await asyncio.wait_for(stop.wait(), timeout=wait_s)
+                        return
+                    except asyncio.TimeoutError:
+                        pass
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return
+
+        clicker = asyncio.create_task(_click_loop()) if can_click else None
+        eval_errors = 0
+        last_poll = 0.0
+        try:
+            while time.monotonic() < deadline:
+                if token_state is not None:
+                    tok = str(token_state.get("token") or "")
+                    if len(tok) > _MIN_TOKEN_LEN:
+                        return tok
+                    err = str(token_state.get("error") or "")
+                    if err:
+                        raise SolveError("turnstile_error", err)
+                now = time.monotonic()
+                remaining = deadline - now
+                if remaining <= 0:
+                    break
+                # State polling is a slow fallback; the binding wakes us first.
+                if now - last_poll < _STATE_POLL_S:
+                    wait_s = min(
+                        _STATE_POLL_S - (now - last_poll), max(0.01, remaining),
+                    )
+                    if ev is not None:
+                        ev.clear()
+                        try:
+                            await asyncio.wait_for(ev.wait(), timeout=wait_s)
+                        except asyncio.TimeoutError:
+                            pass
+                    else:
+                        await asyncio.sleep(wait_s)
+                    continue
+                last_poll = time.monotonic()
+                try:
+                    state = await asyncio.wait_for(
+                        page.evaluate(_POLL_JS),
+                        timeout=min(1.0, max(0.15, deadline - time.monotonic())),
+                    )
+                    eval_errors = 0
+                except asyncio.TimeoutError:
+                    eval_errors += 1
+                    state = None
+                except Exception:
+                    eval_errors += 1
+                    state = None
+                if eval_errors >= 30:
+                    raise SolveError(
+                        "page_unresponsive",
+                        f"poll evaluate failed {eval_errors} times consecutively",
+                    )
+                if state:
+                    tok, err, hidden, box = state[0], state[1], state[2], state[3]
+                    if isinstance(box, (list, tuple)) and len(box) == 4:
+                        bx = [float(v) for v in box]
+                        if bx[2] > 15 and bx[3] > 20:
+                            box_holder["box"] = bx
+                    token = tok if (tok and len(tok) > _MIN_TOKEN_LEN) else ""
+                    if not token and hidden and len(hidden) > _MIN_TOKEN_LEN:
+                        token = hidden
+                    if token:
+                        return token
+                    if err:
+                        raise SolveError("turnstile_error", str(err))
+            return None
+        finally:
+            stop.set()
+            if clicker is not None:
+                clicker.cancel()
+                await asyncio.gather(clicker, return_exceptions=True)
+            if token_state is not None and token_state.get("event") is ev:
+                token_state["event"] = None
 
     # ─── Cloudflare managed challenge (cf_clearance cookie) ────────────────
     async def _drop_challenge_sessions(self) -> None:
@@ -2341,7 +2468,10 @@ class AsyncEngine:
         finally:
             self._active -= 1
             assert self._free is not None
-            self._free.put_nowait(slot)
+            if self._slot_healthy(slot):
+                self._free.put_nowait(slot)
+            else:
+                self._spawn_slot_recycle(slot)
 
         return {
             "token": None,

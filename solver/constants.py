@@ -99,19 +99,39 @@ HTML_TEMPLATE: str = """<!DOCTYPE html>
                     callback: function(token) {
                         window.__tsToken = token;
                         __tsAttr('data-ts-token', token);
+                        if (typeof window.__tsReport === 'function') {
+                            try { window.__tsReport(token); } catch (e) {}
+                        }
                     },
                     'error-callback': function(code) {
                         var m = 'error:' + String(code || 'unknown');
                         window.__tsError = m;
                         __tsAttr('data-ts-err', m);
+                        if (typeof window.__tsReport === 'function') {
+                            try { window.__tsReport(m); } catch (e) {}
+                        }
                     },
                     'expired-callback': function() {
-                        window.__tsError = 'expired';
+                        var m = 'expired';
+                        window.__tsError = m;
                         window.__tsToken = null;
-                        __tsAttr('data-ts-err', 'expired');
+                        __tsAttr('data-ts-err', m);
+                        if (typeof window.__tsReport === 'function') {
+                            try { window.__tsReport(m); } catch (e) {}
+                        }
                     },
-                    'timeout-callback': function() { __tsAttr('data-ts-err', 'timeout'); },
-                    'unsupported-callback': function() { __tsAttr('data-ts-err', 'unsupported'); }
+                    'timeout-callback': function() {
+                        __tsAttr('data-ts-err', 'timeout');
+                        if (typeof window.__tsReport === 'function') {
+                            try { window.__tsReport('error:timeout'); } catch (e) {}
+                        }
+                    },
+                    'unsupported-callback': function() {
+                        __tsAttr('data-ts-err', 'unsupported');
+                        if (typeof window.__tsReport === 'function') {
+                            try { window.__tsReport('error:unsupported'); } catch (e) {}
+                        }
+                    }
                 }, window.__tsConfig);
 
                 window.__tsWidgetId = turnstile.render('#cf-turnstile', cfg);

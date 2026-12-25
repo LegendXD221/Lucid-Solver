@@ -41,7 +41,7 @@ def _extract_meta(html: str) -> Dict[str, str]:
 
 
 async def fetch_page_meta(
-    url: str, proxy: Optional[str] = None, timeout: float = 6.0,
+    url: str, proxy: Optional[str] = None, timeout: float = 3.0,
 ) -> Dict[str, str]:
     """Return declarative Turnstile attributes found in ``url``'s HTML."""
     parsed = urlparse(url)
